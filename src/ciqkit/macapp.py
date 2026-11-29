@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import os
 import plistlib
+import secrets
 import shutil
 import subprocess
 import sys
@@ -149,20 +150,151 @@ def _run(argv, **kw):
         raise AppError(f"{argv[0]} did not finish within 120 s") from exc
 
 
-def _digest(python: str) -> str:
-    return hashlib.sha256("\0".join((_SOURCE, python, _install_dir())).encode()).hexdigest()
+def _digest(python: str, signer: str) -> str:
+    return hashlib.sha256("\0".join((_SOURCE, python, _install_dir(), signer)).encode()
+                          ).hexdigest()
 
 
-def install(python: str, *, force: bool = False) -> tuple[str, bool]:
+# ── signing ──────────────────────────────────────────────────────────────────
+# macOS stores a privacy grant against the app's *designated requirement*. An
+# ad-hoc signature's requirement is its cdhash, so every rebuild (a new Python,
+# a launcher change, --force) was a new app to macOS and the switches had to be
+# flipped again. Signed with a certificate, the requirement is "this identifier
+# and this leaf certificate", which survives rebuilds. The certificate is
+# self-signed and never trusted system-wide: TCC only compares the hash.
+_CN = "ciqkit local code signing"
+ADHOC = "adhoc"
+
+
+def _signing_dir() -> str:
+    return os.environ.get("CIQKIT_SIGNING_DIR") or os.path.expanduser(
+        "~/Library/Application Support/ciqkit/signing")
+
+
+def _keychain() -> str:
+    return os.path.join(_signing_dir(), "ciqkit-signing.keychain-db")
+
+
+def _check(r, what: str):
+    if r.returncode != 0:
+        raise AppError(f"{what} failed:\n{(r.stderr or r.stdout or '').strip()}")
+    return r
+
+
+def _create_identity(d: str) -> None:
+    """A fresh self-signed code-signing identity in a keychain of its own.
+
+    A keychain of its own, so the login keychain is never touched; its password
+    sits beside it (0600): it guards nothing that running as you could not
+    already reach. /usr/bin/openssl (LibreSSL) on purpose: OpenSSL 3 writes a
+    PKCS#12 that `security import` cannot read.
+    """
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+    password = secrets.token_hex(24)
+    pw_file = os.path.join(d, "password")
+    fd = os.open(pw_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(password)
+    tmp = tempfile.mkdtemp(prefix=".new-", dir=d)
+    try:
+        cfg = os.path.join(tmp, "cfg")
+        with open(cfg, "w") as f:
+            f.write(f"[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n"
+                    f"[dn]\nCN={_CN}\n[ext]\nbasicConstraints=critical,CA:false\n"
+                    "keyUsage=critical,digitalSignature\n"
+                    "extendedKeyUsage=critical,codeSigning\n")
+        key, crt, p12 = (os.path.join(tmp, n) for n in ("key.pem", "crt.pem", "id.p12"))
+        _check(_run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                     "-keyout", key, "-out", crt, "-days", "36500", "-config", cfg]),
+               "creating the signing certificate")
+        _check(_run(["/usr/bin/openssl", "pkcs12", "-export", "-inkey", key, "-in", crt,
+                     "-out", p12, "-passout", "pass:ciqkit"]), "packing the certificate")
+        kc = _keychain()
+        if os.path.lexists(kc):
+            os.unlink(kc)
+        _check(_run(["security", "create-keychain", "-p", password, kc]), "create-keychain")
+        # No auto-lock: install unlocks it anyway, but a lock mid-sign would prompt.
+        _check(_run(["security", "set-keychain-settings", kc]), "set-keychain-settings")
+        _check(_run(["security", "unlock-keychain", "-p", password, kc]), "unlock-keychain")
+        _check(_run(["security", "import", p12, "-k", kc, "-P", "ciqkit", "-f", "pkcs12",
+                     "-T", "/usr/bin/codesign"]), "importing the certificate")
+        # Without this, codesign asks for the key in a dialog nobody at a phone
+        # can answer.
+        _check(_run(["security", "set-key-partition-list", "-S", "apple-tool:,apple:",
+                     "-s", "-k", password, kc]), "set-key-partition-list")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _identity() -> str:
+    """SHA-1 of the signing certificate, its keychain unlocked; created once."""
+    d = _signing_dir()
+    for attempt in (0, 1):
+        try:
+            with open(os.path.join(d, "password")) as f:
+                password = f.read().strip()
+            _check(_run(["security", "unlock-keychain", "-p", password, _keychain()]),
+                   "unlock-keychain")
+            r = _check(_run(["security", "find-certificate", "-c", _CN, "-Z", _keychain()]),
+                       "find-certificate")
+            for line in r.stdout.splitlines():
+                if line.startswith("SHA-1 hash:"):
+                    return line.split(":", 1)[1].strip()
+            raise AppError("the signing keychain holds no certificate")
+        except (OSError, AppError):
+            if attempt:
+                raise
+            _create_identity(d)
+    raise AssertionError("unreachable")
+
+
+def _keychains() -> list[str]:
+    r = _check(_run(["security", "list-keychains", "-d", "user"]), "list-keychains")
+    return [ln.strip().strip('"') for ln in r.stdout.splitlines() if ln.strip()]
+
+
+def _sign(bundle: str, cert: str) -> None:
+    """codesign finds identities only through the user's keychain search list
+    (``--keychain`` alone says "no identity found"), so ours is on it only for
+    the moment of signing. Removing just ours, not writing back a snapshot,
+    keeps a change someone else made meanwhile."""
+    kc = _keychain()
+    listed = _keychains()
+    added = kc not in listed
+    if added:
+        _check(_run(["security", "list-keychains", "-d", "user", "-s", *listed, kc]),
+               "list-keychains")
+    try:
+        _check(_run(["codesign", "--sign", cert, "--force", "--identifier", BUNDLE_ID,
+                     bundle]), "codesign")
+    finally:
+        if added:
+            rest = [k for k in _keychains() if k != kc]
+            _run(["security", "list-keychains", "-d", "user", "-s", *rest])
+
+
+def install(python: str, *, force: bool = False,
+            warn=lambda msg: None) -> tuple[str, bool]:
     """Build the app for ``python``. Returns (path, rebuilt).
 
-    Rebuilding changes the code signature and macOS then drops the grant, so an
-    app that is already right is left alone.
+    Signed with ciqkit's own certificate, a rebuild keeps macOS' grant; only an
+    ad-hoc signature (the fallback, reported through ``warn``) loses it. An app
+    that is already right is left alone either way.
     """
     if sys.platform != "darwin":
         raise AppError("ciqkit.app is a macOS thing; nothing to do here")
     path = app_path()
-    digest = _digest(python)
+    if os.environ.get("CIQKIT_APP_SIGN") == ADHOC:
+        signer = ADHOC
+    else:
+        try:
+            signer = _identity()
+        except AppError as exc:
+            signer = ADHOC
+            warn(f"signing ad-hoc, so macOS will forget its permissions on every "
+                 f"rebuild: {exc}")
+    digest = _digest(python, signer)
     current = info()
     if current and current.get("CIQKitDigest") == digest and not force:
         return path, False
@@ -201,10 +333,12 @@ def install(python: str, *, force: bool = False) -> tuple[str, bool]:
                 "NSAppleEventsUsageDescription":
                     "ciqkit positions and drives the Connect IQ simulator window.",
                 "CIQKitPython": python, "CIQKitInstall": _install_dir(),
-                "CIQKitDigest": digest}, f)
-        signed = _run(["codesign", "--sign", "-", "--force", "--identifier", BUNDLE_ID, staged])
-        if signed.returncode != 0:
-            raise AppError(f"codesign failed:\n{signed.stderr}")
+                "CIQKitDigest": digest, "CIQKitSigning": signer}, f)
+        if signer == ADHOC:
+            _check(_run(["codesign", "--sign", "-", "--force", "--identifier", BUNDLE_ID,
+                         staged]), "codesign")
+        else:
+            _sign(staged, signer)
         if os.path.lexists(path):
             os.rename(path, os.path.join(tmp, "old.app"))
         os.rename(staged, path)

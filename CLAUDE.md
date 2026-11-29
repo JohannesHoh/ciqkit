@@ -204,7 +204,8 @@ the working tree is CRLF; git normalises on commit.
 
 `CIQ_HOME` (SDK path) · `CIQKIT_BUILD_CMD` (default `./scripts/build.sh -d {device}`, else built-in monkeyc via `ciqkit/build.py`)
 · `CIQKIT_DEV_KEY` (developer key; default `~/.config/ciqkit/developer_key.der`)
-· `CIQKIT_BASH` · `CIQKIT_OCR_LANG` · `CIQSIM_TRANSPORT`
+· `CIQKIT_APP_DIR` · `CIQKIT_SIGNING_DIR` (ciqkit.app's signing keychain)
+· `CIQKIT_APP_SIGN=adhoc` (tests) · `CIQKIT_BASH` · `CIQKIT_OCR_LANG` · `CIQSIM_TRANSPORT`
 · `CIQSIM_SOCK` · `CIQSIM_IDLE_EXIT_S` (600) · `CIQSIM_SIM_LEASE_TIMEOUT_S` ·
 `CIQSIM_ZOMBIE_GRACE_S` (60) · `CIQSIM_JOB_RETENTION_S` (900) · `CIQSIM_SHUTDOWN_GRACE_S` (20) ·
 `CIQKIT_SESSION_LABEL` · `CIQKIT_LOG_LEVEL` (`DEBUG` adds per-frame face-detector

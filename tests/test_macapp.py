@@ -191,3 +191,42 @@ def test_the_permission_probe_really_answers(monkeypatch):
     monkeypatch.setattr(preflight, "check_once", lambda: {})
     rep = preflight.report()
     assert isinstance(rep["accessibility"], bool) and isinstance(rep["screen_recording"], bool)
+
+
+@mac
+@pytest.mark.skipif(not os.path.exists("/usr/bin/security"), reason="needs security(1)")
+def test_a_certificate_signature_survives_a_rebuild(app, monkeypatch):
+    """The point of the certificate: macOS keys its grant on the designated
+    requirement, and an ad-hoc one (a cdhash) changes with every build.
+    Signing puts the tmp keychain on the user's search list for a moment and
+    must take it off again."""
+    path, py, _out = app
+    monkeypatch.delenv("CIQKIT_APP_SIGN")
+    before = macapp._keychains()
+
+    def requirement():
+        r = subprocess.run(["codesign", "-d", "-r-", path], capture_output=True, text=True)
+        return [ln for ln in (r.stdout + r.stderr).splitlines() if "designated" in ln][0]
+
+    assert "cdhash" in requirement()
+    assert macapp.install(py) == (path, True)    # ad-hoc -> certificate re-signs once
+    first = requirement()
+    assert f'identifier "{macapp.BUNDLE_ID}" and certificate leaf' in first
+    assert macapp.install(py) == (path, False)
+    assert macapp.install(py, force=True) == (path, True)
+    assert requirement() == first
+    assert macapp.info()["CIQKitSigning"] != macapp.ADHOC
+    assert macapp._keychains() == before
+
+
+@mac
+def test_without_a_certificate_it_signs_ad_hoc_and_says_so(app, monkeypatch, tmp_path):
+    path, py, _out = app
+    monkeypatch.delenv("CIQKIT_APP_SIGN")
+
+    def no_identity():
+        raise macapp.AppError("no keychain here")
+    monkeypatch.setattr(macapp, "_identity", no_identity)
+    said = []
+    assert macapp.install(py, warn=said.append) == (path, False)
+    assert said and "ad-hoc" in said[0]
