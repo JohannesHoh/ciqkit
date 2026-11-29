@@ -27,6 +27,10 @@ has, install from a clone (`pip install -e ".[sim]"`).
   Recording instead of the terminal, `node` or `Python` that happened to start
   it. Opt-in. `ciqkit mac-app status` and `ciqkit doctor` then report what macOS
   allows the broker, not the calling shell.
+  The app is signed with a
+  self-signed certificate ciqkit keeps in a keychain of its own, so rebuilding
+  it (another Python, a newer ciqkit) keeps the permissions; an ad-hoc signature
+  lost them on every rebuild.
 * macOS capture reads the simulator window's own drawing
   (`CGWindowListCreateImage` with the window id) instead of an on-screen
   region, so another app's window over the simulator can no longer end up in

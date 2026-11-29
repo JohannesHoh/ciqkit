@@ -34,6 +34,9 @@ def private_runtime_dir(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("CIQKIT_STORAGE_JOURNAL", str(base / "storage-journal"))
     # A developer's real ciqkit.app must not start brokers for the tests.
     monkeypatch.setenv("CIQKIT_APP_DIR", str(base / "apps"))
+    # ...nor touch their keychains: tests sign ad-hoc unless one opts in.
+    monkeypatch.setenv("CIQKIT_APP_SIGN", "adhoc")
+    monkeypatch.setenv("CIQKIT_SIGNING_DIR", str(base / "signing"))
     monkeypatch.delenv("CIQKIT_APP", raising=False)
     monkeypatch.setenv("CIQKIT_SIM_APPS_DIR", str(base / "sim-apps"))
 

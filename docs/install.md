@@ -75,7 +75,24 @@ broker runs through the app from then on; `ciqkit mac-app uninstall` undoes it.
 
 The app runs one fixed interpreter and module and is not a sandbox: anything
 that runs as you and can edit ciqkit's files can still use its permission.
-Rebuilding it (another interpreter, `--force`) makes macOS ask again.
+
+`install` signs the app with a self-signed certificate it creates once, in a
+keychain of its own under `~/Library/Application Support/ciqkit/signing` (never
+the login keychain, and on your keychain search list only while signing). macOS
+keys the permission on that certificate, so rebuilding the app (another
+interpreter, a ciqkit update, `--force`) keeps it. Deleting that folder makes a
+new certificate, and macOS asks again. If signing fails, `install` says so and
+signs ad-hoc: that app loses its permissions on every rebuild.
+
+If `mac-app status` still says NOT allowed with the switch on, the entry belongs
+to an earlier build of the app (an ad-hoc one, or a deleted certificate), and
+flipping it does nothing. Clear ciqkit's entries and ask again:
+
+```bash
+tccutil reset Accessibility io.github.johanneshoh.ciqkit
+tccutil reset ScreenCapture io.github.johanneshoh.ciqkit
+ciqkit sim shutdown && ciqkit mac-app request
+```
 
 ## 3. Windows
 

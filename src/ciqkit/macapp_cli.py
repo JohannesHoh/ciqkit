@@ -29,7 +29,8 @@ def main(argv=None) -> int:
     p = sub.add_parser("install", help="build ~/Applications/ciqkit.app")
     p.add_argument("--python", default=None, help="interpreter that runs the broker")
     p.add_argument("--force", action="store_true",
-                   help="rebuild even if unchanged (macOS then forgets its permissions)")
+                   help="rebuild even if unchanged (an ad-hoc signed app then loses its "
+                        "permissions)")
     sub.add_parser("status", help="show the app and what macOS allows it")
     sub.add_parser("request", help="have macOS list ciqkit in its privacy settings")
     sub.add_parser("uninstall", help="remove the app")
@@ -40,7 +41,9 @@ def main(argv=None) -> int:
             python = args.python or resolve_broker_python()
             if not python:
                 raise macapp.AppError("no interpreter with ciqkit[sim] found; pass --python")
-            path, rebuilt = macapp.install(python, force=args.force)
+            path, rebuilt = macapp.install(
+                python, force=args.force,
+                warn=lambda m: print(f"mac-app: {m}", file=sys.stderr))
             print(f"{'built' if rebuilt else 'already up to date'}: {path}")
             if rebuilt:
                 print(_NEXT + "\nRun `ciqkit mac-app request` to have it listed there.")
@@ -51,7 +54,12 @@ def main(argv=None) -> int:
         if not macapp.installed_for_me():
             print("ciqkit.app is not installed for this ciqkit; run `ciqkit mac-app install`")
             return 1
-        print(f"{macapp.app_path()}\n  runs {macapp.info()['CIQKitPython']}")
+        plist = macapp.info()
+        signing = plist.get("CIQKitSigning", macapp.ADHOC)
+        print(f"{macapp.app_path()}\n  runs {plist['CIQKitPython']}\n  signed: "
+              + ("ad-hoc (a rebuild loses the permissions; `ciqkit mac-app install` "
+                 "re-signs it with ciqkit's own certificate)" if signing == macapp.ADHOC
+                 else f"ciqkit certificate {signing[:12]} (survives rebuilds)"))
         r = _ask_broker(args.cmd == "request")
         if not r:
             return 1
