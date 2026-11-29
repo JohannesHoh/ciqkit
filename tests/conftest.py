@@ -69,3 +69,12 @@ def no_real_memory_pressure(monkeypatch):
     patch it again."""
     from ciqkit.sim import preflight
     monkeypatch.setattr(preflight, "memory_pressure", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def no_real_screen_recording_check(monkeypatch):
+    """capture_window asks macOS whether this process may record the screen; a
+    test run from a shell without the grant must not fail every mocked grab.
+    Tests of the check itself patch it again."""
+    from ciqkit.capture import screenshot_utils as su
+    monkeypatch.setattr(su, "_screen_recording_allowed", lambda: None)

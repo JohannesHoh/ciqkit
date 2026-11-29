@@ -1355,6 +1355,69 @@ def _quartz_window_png(wid: int, x: int, y: int, w: int, h: int, path: str) -> b
         return False
 
 
+class ScreenRecordingDenied(RuntimeError):
+    """This process may not record the screen (macOS privacy setting)."""
+
+
+def _screen_recording_allowed():
+    """True/False from macOS, None when the API is unavailable."""
+    try:
+        import Quartz
+        return bool(Quartz.CGPreflightScreenCaptureAccess())
+    except Exception:
+        return None
+
+
+def _require_screen_recording() -> None:
+    """Fail loudly when macOS will not let THIS process read other windows.
+
+    Without the grant every Quartz grab still "succeeds" -- it just returns
+    the window frame without its content -- so a capture script run from a
+    shell that lacks it (2026-11-29: an agent's shell, after the grant moved
+    to ciqkit.app) reported "No display edges detected / No face detected"
+    for a simulator that was showing the app perfectly. Checked each call (a
+    few microseconds) because the user can grant it while we run.
+    """
+    if _screen_recording_allowed() is False:
+        raise ScreenRecordingDenied(
+            "macOS does not allow this process to record the screen, so the "
+            "simulator cannot be captured from here. Run the capture through "
+            "the ciqkit broker (ciqkit sim shot/nav, the ciqsim_* tools), which "
+            "runs as ciqkit.app and has the grant (`ciqkit mac-app status`), or "
+            "give the program that started this one Screen Recording in System "
+            "Settings > Privacy & Security.")
+
+
+def _flatten_window_alpha(captured):
+    """RGB copy of a grab, with any transparent pixels painted the window's
+    own edge colour.
+
+    A window-id grab (``grab_mode == "window"``) carries the window's alpha:
+    its rounded corners are transparent, and a plain ``convert("RGB")`` turns
+    them black. The device-art detector decides "is this the simulator's white
+    canvas?" from the mean of the four 20x20 corners, and four black corner
+    wedges pulled a venu3 window from ~236 to 174.9 -- under its 180 cut-off --
+    so every shot fell back to the brightness detector, which put the display
+    centre ~180 px too high (offset crop, face pasted twice when framed).
+    Region grabs never had this: the corners held whatever the screen showed.
+    The fill is the median of the window's opaque outer ring (the title and
+    status bars), so a dark-themed window stays dark and the check stays honest.
+    """
+    if "A" not in captured.getbands():
+        return captured.convert("RGB")
+    rgba = np.array(captured.convert("RGBA"))
+    alpha = rgba[:, :, 3]
+    if alpha.min() == 255:
+        return Image.fromarray(rgba[:, :, :3])
+    ring = np.concatenate([rgba[0], rgba[-1], rgba[:, 0], rgba[:, -1]])
+    opaque = ring[ring[:, 3] == 255]
+    fill = (np.median(opaque[:, :3], axis=0) if len(opaque)
+            else np.array([255, 255, 255]))
+    a = (alpha.astype(np.float32) / 255.0)[:, :, None]
+    rgb = rgba[:, :, :3].astype(np.float32) * a + fill[None, None, :] * (1.0 - a)
+    return Image.fromarray(np.clip(rgb + 0.5, 0, 255).astype(np.uint8))
+
+
 def capture_window(hwnd, *, grab_settle_s: float | None = None,
                    refocus: bool = True):
     """Capture the simulator window.  Returns (PIL Image, dpi_scale).
@@ -1406,6 +1469,7 @@ def capture_window(hwnd, *, grab_settle_s: float | None = None,
         if settle > 0:
             time.sleep(settle)
 
+        _require_screen_recording()
         region = (hwnd.left, hwnd.top, hwnd.width, hwnd.height)
         _park_pointer(region)
         x, y, w, h = [int(v) for v in region]
@@ -1448,7 +1512,7 @@ def capture_window(hwnd, *, grab_settle_s: float | None = None,
                     raise RuntimeError((proc.stderr or proc.stdout or "screencapture failed").strip())
 
             with Image.open(tmp_path) as captured:
-                img = captured.convert("RGB")
+                img = _flatten_window_alpha(captured)
         finally:
             try:
                 os.remove(tmp_path)

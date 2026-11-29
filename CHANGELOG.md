@@ -208,6 +208,18 @@ has, install from a clone (`pip install -e ".[sim]"`).
 
 ### Fixed
 
+* macOS: shots were cropped off-centre (and framed shots showed the face twice)
+  since the window-id grab: the window's transparent rounded corners came back
+  black, the "white device-art canvas" corner check failed, and the fallback
+  detector put the display ~180 px too high. Transparent pixels now take the
+  window's own edge colour.
+* A `.prg` path that does not exist fails at once with its path. It used to
+  cost 3 load attempts and 2 simulator restarts ending in "did not load", or,
+  with the same app already loaded, shoot the old build as a warm hit.
+* macOS: capturing from a process without the Screen Recording grant raises
+  `ScreenRecordingDenied` naming the fix, instead of returning a contentless
+  frame that surfaced as "no face detected".
+
 * The control channel no longer accepts wrongly-typed client fields: `id: 7`
   (then unreachable by WAIT), a non-string `app`/`device`/`owner`/`label`, or
   a required chunk arg that is merely truthy (`name: ["x"]`). A list chunk

@@ -130,6 +130,19 @@ def app_identity(app: str, project: str | None = None,
     return f"{os.path.realpath(root) if root else ''}::{app}"
 
 
+def _check_prg(prg) -> None:
+    """Refuse a .prg path that is not there.
+
+    monkeydo only prints "Prg file doesn't exist" and exits; the simulator then
+    shows an empty window and the load verify burned 3 attempts and 2 simulator
+    restarts before saying "did not load", which reads as a capture fault. And
+    with the same app already loaded, the warm path shot the OLD app instead.
+    """
+    if prg and not os.path.isfile(prg):
+        raise SimError(f"the .prg does not exist: {prg} -- build it first, "
+                       f"or check the name (bin/<manifest name>.prg)")
+
+
 class SimSession:
     def __init__(self, sdk: str | None = None, out_dir: str | None = None):
         self.sdk = sdk or detect_sdk()
@@ -256,6 +269,7 @@ class SimSession:
 
     def _load(self, app, prg, device, project, force, max_attempts, anchor,
               storage_start) -> dict:
+        _check_prg(prg)    # before the warm check: a typo must not shoot the old app
         key = app_identity(app, project=project, prg=prg)
         if not force and self.current == (key, device):
             try:
@@ -372,6 +386,7 @@ class SimSession:
     def _push(self, device: str, prg: str):
         """Load the .prg via monkeydo (own the orphan-cleanup + modal-dismiss that
         push_to_sim does, without its strict wait_for_app_pixels wait)."""
+        _check_prg(prg)
         try:
             su._kill_orphan_monkeydo()
             su.dismiss_modal_dialogs(verbose=False)

@@ -542,3 +542,25 @@ def test_monkeydo_sweep_takes_the_whole_tree_and_orphaned_shells(monkeypatch):
     monkeypatch.setitem(sys.modules, "ciqkit._winapi", fake)
     su._kill_monkeydo_trees_win()
     assert sorted(killed) == [10, 11, 12, 13, 20]
+
+
+
+def test_a_missing_prg_fails_at_once_with_its_path(session, tmp_path, monkeypatch):
+    # monkeydo only prints "Prg file doesn't exist" to a log nobody reads; the
+    # load used to spend 3 attempts and 2 simulator restarts, then blame the load.
+    import ciqkit.sim.session as mod
+    spawned = []
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda *a, **k: spawned.append(a))
+    missing = str(tmp_path / "bin" / "Nope.prg")
+    with pytest.raises(SimError, match="does not exist: .*Nope.prg"):
+        session._push("venu3", missing)
+    assert spawned == []
+
+
+def test_a_missing_prg_is_not_shot_warm(session, tmp_path):
+    # The same app already loaded used to make a typo'd path a warm hit: the
+    # shot showed the OLD build and said ok.
+    session.current = ("whatever", "venu3")
+    with pytest.raises(SimError, match="does not exist"):
+        session._load("app", str(tmp_path / "Nope.prg"), "venu3", None,
+                      False, 3, None, "fresh")
