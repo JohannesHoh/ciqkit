@@ -7,7 +7,7 @@ Short reference. Step by step: [tutorial](tutorial/README.md) for a new project,
 
 ```bash
 ciqkit new my-face --type watchface --devices venu3,fr255
-cd my-face && ciqkit sim shot home --native
+cd my-face && ciqkit sim shot home
 ```
 
 | Flag | Meaning |

@@ -127,7 +127,7 @@ attempts.
 
 ```bash
 ciqkit sim shot NAME [--project DIR] [--prg PATH] [--device venu3]
-                     [--anchor TEXT ...] [--native] [--no-crop] [--force]
+                     [--anchor TEXT ...] [--framed | --native] [--no-crop] [--force]
                      [--out-dir DIR] [--urgent | --priority P]
 ```
 
@@ -140,10 +140,11 @@ what makes a repeat capture take 5 s instead of 80 — but after a rebuild the
 output path is unchanged, so the warm shortcut would re-shoot the *previous*
 build's screen.
 
-Default output is the watch face composited onto the device body and strap from
-your SDK's device images — what a store listing image should look like. Pass
-`--native` for the bare cropped face, `--no-crop` for the whole simulator
-window.
+Default output is the bare cropped watch face. `--framed` composites it onto
+the device body and strap from your SDK's device images — what a store listing
+image should look like, but it contains Garmin's artwork, so never commit or
+publish one. `--native` (the default) is still accepted; `--no-crop` saves the
+whole simulator window and overrides `--framed`.
 
 Without `--out-dir`, PNGs go to a private runtime directory (printed in the
 result). ciqkit never writes into your project unless you ask it to.
@@ -190,8 +191,8 @@ and computes the canvas as a mask once per clip. The remaining ~0.15 s is
 
 On Windows a grab is ~0.04 s (`PrintWindow`), so a clip runs at the
 `--interval` floor: 5 fps at the default 200 ms. The Windows simulator window
-never shows the whole device art, so frames are framed onto Garmin's device
-PNG; that PNG is prepared once per device, not per frame.
+never shows the whole device art, so `--framed` frames are composited onto
+Garmin's device PNG; that PNG is prepared once per device, not per frame.
 
 Use it to confirm that something changes over time, to step through states, or
 to watch an animation at ~4.6 fps. It is still sampling: anything faster than
@@ -480,9 +481,9 @@ client names.
 
 ## The simulator port
 
-`monkeydo` has no port option. On SDK 9.1.0 (`ShellUtils.findSimulatorPort` in
-`monkeybrains.jar`) it walks 127.0.0.1:1234–1238, spawns `bin/shell` against each
-port, and takes the first one whose shell prints `Shell Version`. The simulator
+`monkeydo` has no port option. On SDK 9.1.0 it tries 127.0.0.1:1234–1238 in
+order, starting `bin/shell` against each port, and uses the first one whose
+shell prints `Shell Version`. The simulator
 binds the first free port from 1234 upward, and it has no port setting either:
 no flag, environment variable or `simulator.ini` key.
 
@@ -499,10 +500,12 @@ consequences, both handled by `ciqkit.sim.simport`:
   handing monkeydo its own `-s` shell: a shim that passes the simulator's real
   port to the SDK shell and refuses every other port at once. The shim engages
   only when a foreign listener is actually in the way, and falls back to plain
-  `monkeydo` if java, the SDK shell or the `MonkeyDoDeux` class is missing.
+  `monkeydo` if java, the SDK shell or the class the SDK's `monkeydo` script
+  runs is missing.
   On POSIX it is a two-line `sh` script that `exec`s the real shell. On Windows
-  it is a batch file. A batch file cannot `exec`, and monkeydo ends each shell
-  with `Process.destroy()`, which kills `cmd.exe` but not its child. The orphaned
+  it is a batch file. A batch file cannot `exec`, and when monkeydo is done
+  with a shell it terminates that process, which kills `cmd.exe` but not its
+  child. The orphaned
   `shell.exe` kept monkeydo's pipe open, so a run that had printed `PASSED`
   never exited. So the simulator's port goes through `shellrelay.py`, which
   kills `shell.exe` when its `cmd.exe` dies.

@@ -1061,7 +1061,7 @@ class SimSession:
 
     # ── screenshot ─────────────────────────────────────────────────────────────
     @_with_dismissed
-    def shot(self, name: str, crop: bool = True, frame: bool = True, anchor=None,
+    def shot(self, name: str, crop: bool = True, frame: bool = False, anchor=None,
              out_dir: str | None = None,
              settle_s: float = DEFAULT_SHOT_SETTLE_S, marker: str | None = None,
              marker_timeout_s: float = 20.0, marker_regex: bool = False) -> dict:
@@ -1070,11 +1070,12 @@ class SimSession:
         # seconds after boot and the real page then renders; shooting too early
         # catches the banner. dismiss_modal_dialogs clears stray sim dialogs too.
         #
-        # frame=True (the DEFAULT) composites the captured face onto Garmin's SDK
-        # device PNG — the full watch body + silicone band — so store images show
-        # the watch WITH its strap, not a bare cropped bezel. Pass frame=False
-        # (native) to get the tight round-face crop instead. Framing falls back to
-        # the raw crop if face detection or the SDK device PNG is unavailable.
+        # frame=False (the DEFAULT, "native") saves the tight round-face crop.
+        # frame=True composites the captured face onto Garmin's SDK device PNG —
+        # the full watch body + silicone band — for store images. It is opt-in
+        # because that output contains Garmin's device artwork, which a user must
+        # not commit or redistribute by accident. Framing falls back to the raw
+        # crop if face detection or the SDK device PNG is unavailable.
         # `marker`: take the shot when the app's console prints that text (an
         # app's own "page N is up" line) instead of after a guessed sleep.
         # `settle_s` then counts from the marker.
@@ -1351,7 +1352,7 @@ class SimSession:
     DEFAULT_REFOCUS_EVERY = 25
 
     def record(self, name: str, duration_s: float = 8.0, interval_ms: int = 200,
-               crop: bool = True, frame: bool = True,
+               crop: bool = True, frame: bool = False,
                out_dir: str | None = None,
                settle_s: float = DEFAULT_SHOT_SETTLE_S, keep_frames: bool = True,
                sheet_cols: int = 6, max_frames: int = 300,
@@ -1375,15 +1376,16 @@ class SimSession:
         is outside the bezel and therefore identical all clip, so it is now
         detected once as a mask and pasted (~0.02 s).
 
-        With ``frame=True`` (the default) every frame is framed exactly like
-        :meth:`shot`: the COMPLETE watch (body + band) on the dark store
-        background, via the device-art trim or the SDK composite. The framing
+        With ``frame=True`` (opt-in; the default is the tight face crop, as for
+        :meth:`shot`, because framed output contains Garmin's device artwork)
+        every frame is framed exactly like :meth:`shot`: the COMPLETE watch
+        (body + band) on the dark store background, via the device-art trim or
+        the SDK composite. The framing
         geometry is detected ONCE on the first frame and the identical
         transform is applied to every frame, so the clip cannot jitter --
         re-running the brightness-based detection per frame is known to wobble
-        on bright content. Pass ``frame=False`` for the old tight face-box
-        crop (also detected once), or ``crop=False`` as well for the raw
-        window. Outputs:
+        on bright content. ``frame=False`` gives the tight face-box crop
+        (also detected once); add ``crop=False`` for the raw window. Outputs:
 
           <name>.gif          -- animated GIF, TIME-COMPRESSED for playback:
                                 the real capture timestamps set the frame

@@ -6,7 +6,7 @@
 ciqkit new my-app --devices venu3,fr255
 cd my-app
 ciqkit doctor --project .
-ciqkit sim shot home --native --out-dir shots
+ciqkit sim shot home --out-dir shots
 ```
 
 Once you know what text your first screen shows, add `--anchor TEXT` (or an

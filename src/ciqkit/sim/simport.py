@@ -1,16 +1,15 @@
 """Where the Connect IQ Simulator is listening, and what else is in the way.
 
-How monkeydo finds the simulator (read out of SDK 9.1.0's monkeybrains.jar,
-``ShellUtils.findSimulatorPort``; there is no port flag): it walks
-127.0.0.1:1234..1238 in order, spawns ``bin/shell --transport=tcp
---transport_args=127.0.0.1:<port>`` for each, and takes the first port whose
-shell prints ``Shell Version``. The simulator binds the first free port from
+How monkeydo finds the simulator, as it behaves on SDK 9.1.0 (there is no
+port flag): it tries 127.0.0.1:1234..1238 in order, starting ``bin/shell
+--transport=tcp --transport_args=127.0.0.1:<port>`` for each, and uses the
+first port whose shell prints ``Shell Version``. The simulator binds the first free port from
 1234 up. When none of the five answers, monkeydo prints
 ``Unable to connect to simulator.``
 
 So another program on 1234 does NOT stop monkeydo reaching a simulator on 1235
 -- measured 2026-09-28 with LM Studio on 127.0.0.1:1234 and the simulator on
-*:1235, a 221-test BA3 run passed. What it costs is time: the foreign server
+*:1235, a 221-test unit-test run passed. What it costs is time: the foreign server
 accepts the TCP connection but never speaks the device protocol, so the shell
 sits until its own ``Timeout waiting for device info`` (~16 s) before monkeydo
 moves on. Every push and every test run pays that, which is enough to push a
@@ -22,15 +21,16 @@ one bound beyond 1238 because five ports were taken. :func:`status` tells those
 apart; :func:`wait_for_port` covers the just-launched case.
 
 Neither end is configurable, so ciqkit cannot simply use another range: the
-simulator has no port setting (no flag, env var or simulator.ini key) and the
-1234..1238 walk is a pair of bytecode constants. What IS configurable is the
-shell monkeydo spawns per probe (MonkeyDoDeux ``-s``). :func:`monkeydo_command`
+simulator has no port setting (no flag, env var or simulator.ini key) and
+nothing moves monkeydo's 1234..1238 range. What CAN be changed is the shell it
+starts per probe: the SDK's own bin/monkeydo script passes that shell's path
+as ``-s`` on its java line. :func:`monkeydo_command`
 points it at a two-line shim that hands the simulator's own port to the real
 shell and refuses every other port instantly, so a foreign listener costs
 nothing. It only engages when a foreign listener is actually in the way.
 
-The probe (ShellUtils.findSimulatorPort) has no timeout of its own: it reads
-the shell's output until "Shell Version" or EOF. The ~16 s above is how long
+monkeydo puts no timeout of its own on a probe: it waits until the shell
+prints "Shell Version" or exits. The ~16 s above is how long
 bin/shell takes to give up on LM Studio; against a listener that accepts and
 never answers it waits forever (on Windows: a push still hanging after 300 s).
 On Windows the shim is a batch file plus shellrelay.py -- see ``_SHIM_CMD``.
@@ -57,7 +57,7 @@ import time
 import zipfile
 from dataclasses import dataclass, field
 
-MONKEYDO_PORTS = range(1234, 1239)   # ShellUtils.findSimulatorPort, SDK 9.1.0
+MONKEYDO_PORTS = range(1234, 1239)   # what monkeydo tries, in order (SDK 9.1.0)
 SHELL_PROBE_TIMEOUT_S = 16           # measured: bin/shell vs a non-simulator listener
 IS_WIN = sys.platform == "win32"
 # ConnectIQ.app/Contents/MacOS/simulator; bin\simulator.exe on Windows.
@@ -276,9 +276,10 @@ done
 exit 1
 """
 # Windows: Java runs a .cmd through cmd.exe, so the shim is a batch file, and
-# with no exec it cannot BECOME the real shell. MonkeyDoDeux ends every shell
-# with Process.destroy(), which on Windows kills cmd.exe alone; an orphaned
-# shell.exe kept MonkeyDoDeux's pipe open and the run never exited. So the
+# with no exec it cannot BECOME the real shell. When monkeydo is done with a
+# shell it terminates that process -- here cmd.exe -- and on Windows the
+# shell.exe under it kept running; the orphan held monkeydo's output pipe open
+# and the run never exited. So the
 # simulator's port goes to shellrelay.py, which takes shell.exe down with
 # cmd.exe. Delayed expansion compares the arguments without cmd re-parsing
 # their quotes; the match is on "127.0.0.1:PORT" because "=" ends the search

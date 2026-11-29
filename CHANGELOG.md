@@ -26,8 +26,7 @@ has, install from a clone (`pip install -e ".[sim]"`).
   through, so macOS lists `ciqkit` itself under Accessibility and Screen
   Recording instead of the terminal, `node` or `Python` that happened to start
   it. Opt-in. `ciqkit mac-app status` and `ciqkit doctor` then report what macOS
-  allows the broker, not the calling shell.
-  The app is signed with a
+  allows the broker, not the calling shell. The app is signed with a
   self-signed certificate ciqkit keeps in a keychain of its own, so rebuilding
   it (another Python, a newer ciqkit) keeps the permissions; an ad-hoc signature
   lost them on every rebuild.
@@ -508,6 +507,14 @@ release, not by review:
 
 ### Changed
 
+* Screenshots are native by default. `sim shot`, `shots`, `shot-on` and
+  `record` (and the `ciqsim_shot`/`shots`/`record` MCP tools) now save the
+  cropped watch face unless asked for `--framed` (`framed: true`), because the
+  framed render pastes the face into Garmin's SDK device image and a user
+  could commit or publish it without noticing. `--native` is still accepted
+  (the CLI refuses it beside `--framed`; over MCP `native: true` wins over
+  `framed: true`); `--framed --no-crop` saves the raw
+  window, as `--no-crop` always did for `shot-on` and `record`.
 * `--anchor` now also verifies the load, not just the captured frame — matching
   the expected text proves the *right* screen is up. The docs already described
   this; the CLI was not wiring it through.

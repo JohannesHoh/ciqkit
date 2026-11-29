@@ -160,7 +160,7 @@ def reach_chunk(*, screen, steps, anchor=None) -> Chunk:
 
 
 def screen_chunks(*, project, device, name, prg=None, anchor=None, seed=None,
-                  steps=None, storage=None, out_dir=None, crop=True, frame=True,
+                  steps=None, storage=None, out_dir=None, crop=True, frame=False,
                   force=False, fit=None, marker=None, marker_timeout_s=None) -> list:
     """The chunks of one screenshot: [SEED] LOAD [REACH] SHOT [RESTORE].
 
@@ -198,7 +198,7 @@ def screen_chunks(*, project, device, name, prg=None, anchor=None, seed=None,
 MARKER_TIMEOUT_S = 20.0
 
 
-def _shot_chunk(name, *, crop=True, frame=True, anchor=None, out_dir=None,
+def _shot_chunk(name, *, crop=True, frame=False, anchor=None, out_dir=None,
                 marker=None, marker_timeout_s=None) -> Chunk:
     args = {"name": name, "crop": crop, "frame": frame, "anchor": anchor,
             "out_dir": out_dir, "settle_s": DEFAULT_SHOT_SETTLE_S}
@@ -212,7 +212,7 @@ def _shot_chunk(name, *, crop=True, frame=True, anchor=None, out_dir=None,
 
 
 def marker_shot_chunks(*, project, device, shots, prg=None, storage=None,
-                       out_dir=None, crop=True, frame=True, fit=None,
+                       out_dir=None, crop=True, frame=False, fit=None,
                        timeout_s=None) -> list:
     """LOAD, then one SHOT per ``shots`` entry ``{marker, name[, timeout_s]}``.
 
@@ -237,7 +237,7 @@ def record_budget(duration_s: float) -> float:
 
 def record_chunks(*, project, device, name, duration_s, interval_ms, playback_ms,
                   prg=None, seed=None, storage=None, out_dir=None, crop=True,
-                  frame=True, keep_frames=True, force=False, fit=None) -> list:
+                  frame=False, keep_frames=True, force=False, fit=None) -> list:
     """[SEED] LOAD RECORD [RESTORE]."""
     refuse_seed_with_prg(seed, prg)
     chunks = []

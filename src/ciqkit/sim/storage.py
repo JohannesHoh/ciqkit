@@ -613,7 +613,7 @@ def check(entry: dict, *, crash_screen: bool = False, pin_to: str | None = None,
 class StorageRun:
     """snapshot -> declared start state -> run -> check, in one object::
 
-        with StorageRun(prg, kind="capture", app="ba3", artifacts=out_dir,
+        with StorageRun(prg, kind="capture", app="myapp", artifacts=out_dir,
                         start="fresh") as run:
             push_and_shoot()
             run.saw_crash_screen()      # optional, from your own detector

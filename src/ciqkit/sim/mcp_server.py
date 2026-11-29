@@ -74,6 +74,22 @@ def _name_of(project_dir: str) -> str:
 DEVICE_DOC = ("simulator device id. Default: the first manifest.xml product "
               "installed in the SDK, else venu3.")
 
+# Native (the bare cropped face) is the default: a framed render pastes the
+# face into Garmin's SDK device image, and output an agent saves into a repo
+# must not carry Garmin's artwork unless someone asked for it.
+FRAMED_DOC = ("composite the face onto the SDK device image (watch body + "
+              "band) for store listings. Off by default: the output contains "
+              "Garmin's device artwork, so never commit or publish it.")
+# No schema default on `native`: a client that fills in defaults would send
+# native:true beside framed:true and silently lose the framing it asked for.
+NATIVE_DOC = ("bare cropped face; already the default, accepted for older "
+              "callers. native:true wins over framed:true.")
+
+
+def _frame(args: dict) -> bool:
+    return bool(args.get("framed")) and not args.get("native")
+
+
 def _prio(args: dict) -> int:
     return jobs.priority(args.get("priority"), bool(args.get("urgent")))
 
@@ -91,11 +107,10 @@ TOOLS = [
         "name": "ciqsim_shot",
         "description": "Capture ONE screenshot of a Garmin watch app through the "
                        "broker: build (if no prg) -> load + verify it actually "
-                       "loaded (not the watchface) -> frame the face on the watch "
-                       "body+band (store-ready) -> save the PNG. "
-                       "Returns the PNG path. Framed-with-band is the DEFAULT (what "
-                       "store listing images should look like); pass native:true "
-                       "for the bare cropped face without the strap.",
+                       "loaded (not the watchface) -> crop the watch face -> save "
+                       "the PNG. Returns the PNG path. The default is the bare "
+                       "cropped face; pass framed:true for the store-listing "
+                       "render on the SDK device image (contains Garmin artwork).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -125,10 +140,9 @@ TOOLS = [
                                              "after the load; always a cold load"},
                 "marker_timeout_s": {"type": "number", "default": 20,
                                      "description": "how long to wait for on_marker"},
-                "native": {"type": "boolean", "default": False,
-                           "description": "raw cropped face WITHOUT the watch "
-                                          "body+band frame. Default false = framed, "
-                                          "store-ready render with the strap."},
+                "framed": {"type": "boolean", "default": False,
+                           "description": FRAMED_DOC},
+                "native": {"type": "boolean", "description": NATIVE_DOC},
                 "force": {"type": "boolean", "default": False,
                           "description": "COLD reload: always re-push the .prg even "
                                          "if the same app is 'warm'. Set this "
@@ -170,7 +184,9 @@ TOOLS = [
                 "out_dir": {"type": "string",
                             "description": "where to write the PNGs. Default: a "
                                            "private ciqkit directory."},
-                "native": {"type": "boolean", "default": False},
+                "framed": {"type": "boolean", "default": False,
+                           "description": FRAMED_DOC},
+                "native": {"type": "boolean", "description": NATIVE_DOC},
                 "priority": {"type": "string", "enum": list(jobs.PRIORITIES)},
                 "urgent": {"type": "boolean"},
             },
@@ -183,10 +199,10 @@ TOOLS = [
                        "frames for duration_s -> animated GIF (real capture "
                        "timing, time-compressed so it actually animates) + a "
                        "numbered contact-sheet PNG + raw frames. Every frame is "
-                       "framed like ciqsim_shot (the COMPLETE watch with "
-                       "body+band on the store background), with the framing "
-                       "geometry detected once so the clip never jitters; pass "
-                       "native:true for the bare face crop. An optional seed patches constants in "
+                       "the bare face crop by default; framed:true frames each "
+                       "like ciqsim_shot's framed render (contains Garmin "
+                       "artwork), with the geometry detected once so the clip "
+                       "never jitters. An optional seed patches constants in "
                        "source/Constants.mc for the build and restores them after.",
         "inputSchema": {
             "type": "object",
@@ -219,11 +235,9 @@ TOOLS = [
                                                "readable. Real frame-gap RATIOS "
                                                "are preserved either way. 0 = "
                                                "raw wall-clock timing."},
-                "native": {"type": "boolean", "default": False,
-                           "description": "frames as the raw cropped face "
-                                          "WITHOUT the watch body+band frame. "
-                                          "Default false = framed like "
-                                          "ciqsim_shot."},
+                "framed": {"type": "boolean", "default": False,
+                           "description": FRAMED_DOC},
+                "native": {"type": "boolean", "description": NATIVE_DOC},
                 "force": {"type": "boolean", "default": False,
                           "description": "COLD reload: always re-push the .prg even "
                                          "if the same app is 'warm'. Set this "
@@ -402,7 +416,7 @@ def _call_tool(name: str, args: dict) -> str:
         chunks = jobs.screen_chunks(
             project=proj, device=device, name=args["name"], prg=args.get("prg"),
             anchor=args.get("anchor"), out_dir=args.get("out_dir"),
-            frame=not args.get("native", False), force=bool(args.get("force")),
+            frame=_frame(args), force=bool(args.get("force")),
             fit=args.get("fit"), marker=args.get("on_marker"),
             marker_timeout_s=args.get("marker_timeout_s"))
         job = jobs.make_job(app=_name_of(proj), device=device, priority=_prio(args),
@@ -422,7 +436,7 @@ def _call_tool(name: str, args: dict) -> str:
             interval_ms=int(args.get("interval_ms", 200)),
             playback_ms=int(args.get("playback_ms", DEFAULT_PLAYBACK_MS)),
             prg=args.get("prg"), seed=args.get("seed") or None,
-            out_dir=args.get("out_dir"), frame=not args.get("native", False),
+            out_dir=args.get("out_dir"), frame=_frame(args),
             force=bool(args.get("force")))
         job = jobs.make_job(app=_name_of(proj), device=device, priority=_prio(args),
                             label=f"record {args['name']}", chunks=chunks)
@@ -498,7 +512,7 @@ def _shots_tool(c, args: dict) -> dict:
         chunks = jobs.screen_chunks(
             project=proj, device=device, name=sc.name, prg=args.get("prg"),
             anchor=sc.anchor or None, seed=sc.seed, steps=sc.steps, storage=st,
-            out_dir=args.get("out_dir"), frame=not args.get("native"), force=True)
+            out_dir=args.get("out_dir"), frame=_frame(args), force=True)
         job = jobs.make_job(app=app, device=device, priority=prio,
                             label=f"shot {sc.name}", chunks=chunks)
         try:

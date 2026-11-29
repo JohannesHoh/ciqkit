@@ -66,6 +66,9 @@ def _run_record(s, frames, **kw):
         return next(it, last)
 
     s._capture = _cap
+    # This file is about the framed path, which is opt-in since native became
+    # the default; frame=False is tested explicitly where it matters.
+    kw.setdefault("frame", True)
     kw.setdefault("settle_s", 0)
     kw.setdefault("interval_ms", 1)
     kw.setdefault("duration_s", 60)

@@ -209,6 +209,45 @@ def test_record_wires_force_native_and_playback_into_the_job(
     assert chunks["record"]["playback_ms"] == 250
 
 
+def _fake_client(monkeypatch, captured):
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        def submit_wait(self, job, timeout_s=0):
+            captured["job"] = job
+            return {"ok": True, "job": {"id": "j", "results": []}}
+
+    monkeypatch.setattr(mcp_server, "Client", FakeClient)
+
+
+@pytest.mark.parametrize("extra, framed", [
+    ({}, False), ({"framed": True}, True), ({"native": True}, False),
+    ({"framed": True, "native": True}, False)])
+def test_shot_is_native_unless_framed_is_asked_for(tmp_path, monkeypatch, extra, framed):
+    """Framed output contains Garmin's device artwork, so an agent gets it only
+    by asking; native:true is still accepted and wins."""
+    (tmp_path / "manifest.xml").write_text("<iq:manifest/>")
+    (tmp_path / "bin").mkdir()
+    captured = {}
+    _fake_client(monkeypatch, captured)
+    mcp_server._call_tool("ciqsim_shot", {"project": str(tmp_path), "name": "home",
+                                          "prg": "bin/App.prg", **extra})
+    chunks = {c.kind: c.args for c in captured["job"].chunks}
+    assert chunks["shot"]["frame"] is framed
+
+
+def test_no_tool_gives_native_a_schema_default(rpc):
+    """A client that fills in schema defaults would send native:true beside
+    framed:true and lose the framing it asked for."""
+    tools = rpc({"jsonrpc": "2.0", "id": 8, "method": "tools/list"})["result"]["tools"]
+    for t in tools:
+        props = t["inputSchema"].get("properties", {})
+        if "native" in props:
+            assert "default" not in props["native"], t["name"]
+            assert "framed" in props, t["name"]
+
+
 def test_a_failing_tool_call_returns_the_message_without_a_traceback(rpc, tmp_path):
     is_err, text = _tool(rpc, "ciqsim_status", {})  # warm-up: protocol still answers
     is_err, text = _tool(rpc, "ciqsim_shot", {"project": str(tmp_path / "missing")})

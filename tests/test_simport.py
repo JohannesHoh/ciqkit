@@ -180,7 +180,7 @@ def test_windows_without_java_translates_flags_for_the_batch_file(monkeypatch, t
 
 
 def test_windows_shim_engages_behind_a_foreign_listener(monkeypatch, tmp_path):
-    """MonkeyDoDeux's port probe has no timeout of its own: on Windows a
+    """monkeydo puts no timeout of its own on a port probe: on Windows a
     listener that never answers held a push forever (measured: >300 s)."""
     import os
     import zipfile
@@ -221,8 +221,8 @@ def test_windows_shim_script_passes_only_the_simulator_port(tmp_path, monkeypatc
 
 @win_only
 def test_relay_takes_the_shell_down_with_its_parent():
-    """MonkeyDoDeux destroys the shim's cmd.exe; TerminateProcess takes no
-    children along, and the orphaned shell kept the run from ever exiting."""
+    """monkeydo terminates the shim's cmd.exe; Windows takes no children
+    along, and the orphaned shell kept the run from ever exiting."""
     import os
     import subprocess
     import time

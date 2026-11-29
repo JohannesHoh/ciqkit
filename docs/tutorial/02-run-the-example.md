@@ -43,7 +43,7 @@ first command after a while is slow: the simulator has to start.
 ## Take your first screenshot
 
 ```bash
-ciqkit sim shot home --native --anchor toe --out-dir shots
+ciqkit sim shot home --anchor toe --out-dir shots
 ```
 
 What happens: build, start the simulator, load the app, **verify the app really
@@ -51,9 +51,9 @@ replaced the watch face that was showing**, check that the text `toe` is on the
 screen (that is the `--anchor`, read with OCR), and save `shots/home.png`. Open
 it.
 
-* `--native` saves only the watch screen. Without it you get the screen
-  composited into a picture of the watch, which uses Garmin's artwork: fine to
-  look at, never commit it.
+* The PNG is only the watch screen (the default, also spelled `--native`).
+  `--framed` composites it into a picture of the watch, which uses Garmin's
+  artwork: fine to look at, never commit it.
 * Exit code 3 means the anchor text was not found: you are not looking at the
   screen you think you are.
 
@@ -63,7 +63,7 @@ it.
 `draw`), each with the button presses to reach it:
 
 ```bash
-ciqkit sim shots --all --native --out-dir shots
+ciqkit sim shots --all --out-dir shots
 ```
 
 One JSON line per screen; open `shots/*.png`. Try another device with
@@ -76,7 +76,7 @@ at the top and bottom.
 * `ciqkit doctor --project .` checks the project, `ciqkit sim test` runs its
   unit tests, `ciqkit sim shot` / `shots --all` capture verified screens.
 * `--anchor TEXT` turns "a PNG appeared" into "this screen says what I expect".
-* Use `--native` for anything you might commit.
+* Never commit a `--framed` shot; the default output is the one to keep.
 
 Next: [3. Change it and verify](03-change-and-verify.md). More on the
 commands: [../sim.md](../sim.md), [../config.md](../config.md).

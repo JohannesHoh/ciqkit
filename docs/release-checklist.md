@@ -39,14 +39,14 @@ place you stall.
 3. Tutorial 02–05 end to end, with the simulator:
    * 02: get the example (clone, or `ciqkit new tictactoe --template
      tictactoe`), `ciqkit doctor --project .`, `ciqkit sim test` (13 tests
-     pass), `ciqkit sim shot home --native --anchor …`, `ciqkit sim shots --all
-     --native --out-dir shots`;
+     pass), `ciqkit sim shot home --anchor …`, `ciqkit sim shots --all
+     --out-dir shots`;
    * 03: change a colour and the AI level, re-shoot, `ciqkit layout`;
    * 04: register the MCP servers (`ciqkit-mcp`, and the SDK server from the
      packed `.tgz`: `npm i -g ./ciqkit-sdk-mcp-0.1.0.tgz`, `ciqkit-sdk-parse`)
      and run one of the example prompts in a coding agent;
    * 05: `ciqkit new myapp` for `--type app`, `watchface` and `datafield`;
-     `ciqkit sim shot home --native` on each.
+     `ciqkit sim shot home` on each.
 4. Journey 2 on a **real existing project** you have not touched with ciqkit
    (a copy of it): follow [docs/adopt.md](adopt.md): `ciqkit doctor
    --project`, `ciqkit init` (read the diff), `ciqkit init --write --ci`, a
@@ -70,16 +70,19 @@ place you stall.
 Collected from the preparation run. None blocks the mechanics below, but
 several change what users see on day one.
 
-* **Default screenshot output.** `sim shot`/`shots` produce the *framed*
-  render (Garmin's device image) unless `--native`. Make native the default
-  for the public release, so a user never commits Garmin art by accident?
+* **Default screenshot output.** *Done (2026-11-29):* native is
+  the default for `sim shot`/`shots`/`shot-on`/`record` and the MCP tools;
+  the framed render needs `--framed` (`framed: true`); `--native` is still
+  accepted.
 * **Rectangular devices.** venusq2 shots are square crops (about 40 px clipped
   top and bottom); face detection assumes round. Fix before 0.1 or list as a
   known limit in the README?
-* **Committed baselines.** Even `--native` crops keep the bezel ring and button
+* **Committed baselines.** Even native crops keep the bezel ring and button
   labels from the device art, so no example shots are committed and `init
   --ci` expects users to commit their own under `baselines/`. A display-only
-  crop would make baselines safe to commit. OK as is for 0.1?
+  crop would make baselines safe to commit; designed but not built (needs
+  real-simulator verification per device and platform; see the 2026-11-26
+  homework report). OK as is for 0.1, with the display-only crop after?
 * **Names.** PyPI `ciqkit` and npm `ciqkit-sdk-mcp` (check availability, see
   D); repo owner `JohannesHoh`; the MCP server key `garmin-sdk` in generated
   `.mcp.json` files.

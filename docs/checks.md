@@ -42,7 +42,8 @@ arc, while edge ink concentrated in a few arcs is treated as a likely text clip.
 That is what keeps the false-alarm rate usable.
 
 Operates on the **native face crop** — the screen only. Capture with
-`ciqkit sim shot --native` to get input this check understands.
+`ciqkit sim shot` (the default native crop, not `--framed`) to get input this
+check understands.
 
 Framed, cover, hero and icon assets are skipped, because their face is inset
 and the geometry does not apply. **The filter is by filename**: a file whose

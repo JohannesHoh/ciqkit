@@ -39,7 +39,7 @@ def main(argv=None) -> int:
     steps = [f"cd {res.project}",
              "ciqkit doctor --project .   # checks SDK, devices and key",
              "ciqkit sim test             # runs the (:test) unit tests",
-             "ciqkit sim shot home --native   # builds, runs, captures the first screen"]
+             "ciqkit sim shot home   # builds, runs, captures the first screen"]
     print("next steps:\n  " + "\n  ".join(steps), file=sys.stderr)
     return 0
 

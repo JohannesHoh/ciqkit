@@ -417,6 +417,28 @@ def _abs(project_dir, path):
     return jobs.abs_path(project_dir, path)
 
 
+def _framing_flags(sp, what="the watch face"):
+    """--framed (opt-in) and --native (the default, still accepted).
+
+    Native is the default because a framed render pastes the face into
+    Garmin's SDK device image: output a user commits or publishes without
+    thinking about it must not contain Garmin's artwork. --native stays
+    accepted so scripts written for the old default keep working."""
+    g = sp.add_mutually_exclusive_group()
+    g.add_argument("--framed", action="store_true",
+                   help=f"composite {what} onto the SDK device image (body + band) "
+                        "for store listings. Contains Garmin's device artwork: "
+                        "do not commit or redistribute it")
+    g.add_argument("--native", action="store_true",
+                   help="cropped watch face only, without the device image "
+                        "(the default; accepted for older scripts)")
+
+
+def _frame(args) -> bool:
+    # --no-crop saves the raw window, which nothing frames.
+    return bool(args.framed) and not args.no_crop
+
+
 def build_parser(prog="ciqkit sim"):
     import argparse
     p = argparse.ArgumentParser(
@@ -462,9 +484,7 @@ def build_parser(prog="ciqkit sim"):
                     help="text that must appear on screen (OCR); repeatable")
     sp.add_argument("--no-crop", action="store_true",
                     help="save the whole simulator window, uncropped")
-    sp.add_argument("--native", action="store_true",
-                    help="raw cropped watch face WITHOUT the body+band frame "
-                         "(default is framed, suitable for store listings)")
+    _framing_flags(sp)
     sp.add_argument("--out-dir", default=None,
                     help="where to write the PNG (default: a private ciqkit dir)")
     sp.add_argument("--seed", action="append", default=[], metavar="NAME=VALUE",
@@ -489,8 +509,7 @@ def build_parser(prog="ciqkit sim"):
                     help="how long to wait for each marker (default: 20)")
     sp.add_argument("--no-crop", action="store_true",
                     help="save the whole simulator window, uncropped")
-    sp.add_argument("--native", action="store_true",
-                    help="raw cropped watch face WITHOUT the body+band frame")
+    _framing_flags(sp)
     sp.add_argument("--out-dir", default=None,
                     help="where to write the PNGs (default: a private ciqkit dir)")
 
@@ -503,8 +522,7 @@ def build_parser(prog="ciqkit sim"):
                     help="one screen by name; repeatable")
     sp.add_argument("--no-crop", action="store_true",
                     help="save the whole simulator window, uncropped")
-    sp.add_argument("--native", action="store_true",
-                    help="raw cropped watch face WITHOUT the body+band frame")
+    _framing_flags(sp)
     sp.add_argument("--out-dir", default=None,
                     help="where to write <name>.png (default: a private ciqkit dir)")
 
@@ -522,10 +540,7 @@ def build_parser(prog="ciqkit sim"):
                          "captured at the usual ~4.6 fps plays at its real rate "
                          "and only a degraded one gets compressed. Frame-gap "
                          "ratios are preserved. 0 = raw wall-clock timing")
-    sp.add_argument("--native", action="store_true",
-                    help="tight cropped face per frame WITHOUT the watch "
-                         "body+band frame (default is framed like `shot`: the "
-                         "complete watch on the store background)")
+    _framing_flags(sp, what="every frame")
     sp.add_argument("--no-crop", action="store_true",
                     help="raw simulator window frames: no framing, no crop")
     sp.add_argument("--out-dir", default=None)
@@ -694,7 +709,7 @@ def _run_job_command(c: Client, args, proj, name) -> int:
         chunks = jobs.marker_shot_chunks(
             project=proj, device=args.device, shots=shots, prg=args.prg,
             storage=getattr(args, "storage", None), out_dir=args.out_dir,
-            crop=not args.no_crop, frame=not (args.native or args.no_crop),
+            crop=not args.no_crop, frame=_frame(args),
             fit=args.fit, timeout_s=args.marker_timeout)
         job = _mkjob(args, name, chunks, f"shot-on {len(shots)}")
         r = c.submit_wait(job, timeout_s=args.max)
@@ -708,7 +723,7 @@ def _run_job_command(c: Client, args, proj, name) -> int:
             playback_ms=args.playback_ms, prg=args.prg,
             seed=_parse_kv(args.seed, "--seed") if args.seed else None,
             storage=getattr(args, "storage", None), out_dir=args.out_dir,
-            crop=not args.no_crop, frame=not (args.native or args.no_crop),
+            crop=not args.no_crop, frame=_frame(args),
             keep_frames=not args.no_frames, force=getattr(args, "force", False),
             fit=args.fit)
         job = _mkjob(args, name, chunks, f"record {args.name}")
@@ -856,7 +871,7 @@ def _mkjob_screen(args, proj, app, name, *, anchor=None, seed=None, steps=None,
     chunks = jobs.screen_chunks(
         project=proj, device=args.device, name=name, prg=args.prg, anchor=anchor,
         seed=seed, steps=steps, storage=storage or getattr(args, "storage", None),
-        out_dir=out_dir, crop=not args.no_crop, frame=not args.native,
+        out_dir=out_dir, crop=not args.no_crop, frame=_frame(args),
         force=force if force is not None else getattr(args, "force", False),
         fit=getattr(args, "fit", None), marker=getattr(args, "on_marker", None),
         marker_timeout_s=getattr(args, "marker_timeout", None))

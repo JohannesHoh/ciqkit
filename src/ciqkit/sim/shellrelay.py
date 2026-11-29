@@ -1,10 +1,10 @@
 """Windows half of simport's monkeydo shell shim: run the SDK's shell.exe for
 the simulator's port and die with the batch file that started us.
 
-MonkeyDoDeux ends every shell with Process.destroy(). Through the shim that
-process is cmd.exe, and TerminateProcess takes no children with it: the
-orphaned shell.exe held MonkeyDoDeux's output pipe open, its reader thread
-never saw EOF, and a test run that had printed PASSED never exited. POSIX
+When monkeydo is done with a shell it terminates that process. Through the
+shim that process is cmd.exe, and Windows takes no children with it: the
+orphaned shell.exe held monkeydo's output pipe open, monkeydo never saw the
+end of it, and a test run that had printed PASSED never exited. POSIX
 has no such problem because the shim there execs the real shell.
 
 Run as a plain file (``python shellrelay.py ARGS``), not ``-m``: whichever
@@ -32,7 +32,7 @@ def main(argv) -> int:
     # before anything slow so a destroy cannot land in between unnoticed.
     parent = k32.OpenProcess(_SYNCHRONIZE, False, os.getppid())
     try:
-        # Explicit fds: the shell talks to MonkeyDoDeux over these pipes.
+        # Explicit fds: the shell talks to monkeydo over these pipes.
         child = subprocess.Popen([os.environ["CIQ_REAL_SHELL"], *argv],
                                  stdin=0, stdout=1, stderr=2)
     except OSError as e:

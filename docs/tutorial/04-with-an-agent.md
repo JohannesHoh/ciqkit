@@ -69,7 +69,7 @@ check the layout, look APIs up instead of guessing.
 
 * Claim "done" because the code compiled. A build that compiles is not a screen
   that looks right.
-* Commit screenshots taken without `--native`: they contain Garmin's device
+* Commit screenshots taken with `--framed`: they contain Garmin's device
   artwork. Never commit a developer key.
 * Turn off or loosen checks to get a pass, or edit `Constants.mc` instead of
   using `--seed` for a one-off screenshot.

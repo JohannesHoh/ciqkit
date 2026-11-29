@@ -31,13 +31,13 @@ particularly the `[build]` guess (see
 ## 3. First shot
 
 ```bash
-ciqkit sim shot home --native --out-dir shots
+ciqkit sim shot home --out-dir shots
 ```
 
 Look at the PNG. If it is the wrong screen or a blank, run
-`ciqkit doctor --project .` again and see [sim.md](sim.md#known-limits). Use
-`--native` for anything you might commit: without it the image contains
-Garmin's device artwork.
+`ciqkit doctor --project .` again and see [sim.md](sim.md#known-limits). The
+default output is the cropped watch screen; `--framed` adds Garmin's device
+artwork around it, so never commit a `--framed` shot.
 
 ## 4. One baseline per screen
 
@@ -60,7 +60,7 @@ anchor = ["Settings", "Units"]
 ```
 
 ```bash
-ciqkit sim shots --all --native --out-dir baselines
+ciqkit sim shots --all --out-dir baselines
 ```
 
 Full schema, including `seed` and `storage` per screen:
@@ -78,11 +78,11 @@ simulator: it runs `ciqkit layout --fail-under 80` and
 regenerate on your Mac, commit, let CI check.
 
 ```bash
-ciqkit sim shots --all --native --out-dir baselines
+ciqkit sim shots --all --out-dir baselines
 git add baselines && git commit -m "Update baselines"
 ```
 
-Commit only `--native` shots, never framed ones. Both scores are advisory
+Commit only the default (native) shots, never `--framed` ones. Both scores are advisory
 (see [checks.md](checks.md)); a score that drops against a screen's own
 baseline is the real signal.
 

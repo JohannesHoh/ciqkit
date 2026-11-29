@@ -46,7 +46,7 @@ screens), submitted in file order and **cold-loaded** so a screen never inherits
 the previous one's navigation, seed or storage. One JSON line per screen is
 printed — `{screen, ok, path, job_id, error?}` — and the exit code is non-zero
 if any screen failed (the rest still run). `--device`, `--prg`, `--storage`,
-`--native`, `--no-crop` and `--priority` apply to every screen; `--storage`
+`--framed`/`--native`, `--no-crop` and `--priority` apply to every screen; `--storage`
 overrides a screen's own. `--prg` cannot be combined with a screen that has a
 `seed` (the seed would be silently ignored). MCP: `ciqsim_shots`.
 

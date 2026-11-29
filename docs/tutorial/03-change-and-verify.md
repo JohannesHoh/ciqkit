@@ -6,7 +6,7 @@ in your copy of the example (`cd ~/tictactoe`).
 ## A baseline first
 
 ```bash
-ciqkit sim shots --all --native --out-dir before
+ciqkit sim shots --all --out-dir before
 ```
 
 ## Change a colour
@@ -22,7 +22,7 @@ constant also colours the "you won" text and your win count on the home screen,
 so those change too. Then re-shoot:
 
 ```bash
-ciqkit sim shots --all --native --force --out-dir after
+ciqkit sim shots --all --force --out-dir after
 ```
 
 `--force` matters here. ciqkit skips re-pushing an app it thinks is already
@@ -44,8 +44,8 @@ one run only. A seed patches the constant, runs the job, and restores the file
 byte for byte:
 
 ```bash
-ciqkit sim shot weak-ai --seed AI_LEVEL=0 --native --out-dir after
-ciqkit sim shot watch-first --seed FIRST_PLAYER=WATCH --native --out-dir after
+ciqkit sim shot weak-ai --seed AI_LEVEL=0 --out-dir after
+ciqkit sim shot watch-first --seed FIRST_PLAYER=WATCH --out-dir after
 ```
 
 That is also how the `you-win` and `draw` screens in `ciqkit.toml` are

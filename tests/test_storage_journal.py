@@ -64,12 +64,12 @@ def test_snapshot_copies_only_that_apps_files(sim, tmp_path):
     sim("OTHER", b"theirs")
     prg = tmp_path / "cap-venu3.prg"
     prg.write_bytes(b"prg")
-    e = storage.snapshot(str(prg), kind="capture", app="ba3")
+    e = storage.snapshot(str(prg), kind="capture", app="myapp")
     assert sorted(e["files"]) == ["DATA/CAP-VENU3.DAT", "DATA/CAP-VENU3.IDX",
                                   "DATA/CAP-VENU3.IMT", "SETTINGS/CAP-VENU3.SET"]
     assert not any("OTHER" in f for f in os.listdir(os.path.join(e["dir"], "DATA")))
     on_disk = json.load(open(os.path.join(e["dir"], "entry.json")))
-    assert on_disk["kind"] == "capture" and on_disk["app"] == "ba3"
+    assert on_disk["kind"] == "capture" and on_disk["app"] == "myapp"
     assert on_disk["prg_sha256"] and on_disk["empty"] is False
 
 
@@ -286,13 +286,13 @@ def test_a_crash_logged_under_the_installed_name_is_found(sim, tmp_path):
 
 
 def test_objstore_is_journaled_and_fixture_renamed(sim, tmp_path):
-    sim("BA3")
-    base = os.path.join(sim.root, "DATA", "MEDIA", "OBJSTORE", "BA3")
+    sim("MYAPP")
+    base = os.path.join(sim.root, "DATA", "MEDIA", "OBJSTORE", "MYAPP")
     os.makedirs(os.path.join(base, "comp"))
     open(os.path.join(base, "comp", "0001.cmp"), "wb").write(b"c1")
-    open(os.path.join(base, "BA3.SEN"), "wb").write(b"s")
-    fx = storage.snapshot("BA3", kind="fixture")
-    assert "DATA/MEDIA/OBJSTORE/BA3/comp/0001.cmp" in fx["files"]
+    open(os.path.join(base, "MYAPP.SEN"), "wb").write(b"s")
+    fx = storage.snapshot("MYAPP", kind="fixture")
+    assert "DATA/MEDIA/OBJSTORE/MYAPP/comp/0001.cmp" in fx["files"]
     storage.reset("CAP-VENU3", fx["dir"])
     assert _read(sim.root, "DATA/MEDIA/OBJSTORE/CAP-VENU3/comp/0001.cmp") == b"c1"
     assert _read(sim.root, "DATA/MEDIA/OBJSTORE/CAP-VENU3/CAP-VENU3.SEN") == b"s"

@@ -58,6 +58,9 @@ tool is the better pick:
 | Garmin's Monkey C VS Code extension | Build, run and debug from the editor | Debugger, official, interactive | ciqkit is for unattended runs: scripts, CI, agents |
 | [matco/connectiq-tester](https://github.com/matco/connectiq-tester) (+ GitHub Action) | Runs Connect IQ unit tests headless in Docker | **Linux CI with no desktop.** ciqkit does not drive the simulator on Linux | No screenshots or navigation there; ciqkit needs macOS or Windows but captures and drives screens |
 | [garmin-simulator-crossplatform-mcp](https://github.com/wroblisko/garmin-simulator-crossplatform-mcp) | MCP server: build, push, send keys, screenshot | Small and simple | ciqkit adds load verification, a broker shared by scripts and agents, OCR anchors and image checks |
+| [keponer/garmin-simulator-mcp](https://github.com/keponer/garmin-simulator-mcp) | MCP server: build, run, unit tests, buttons, tap and swipe, screenshots, logs, OCR, snapshot and restore of app files; macOS and Windows | A wide set of simulator operations in one server, on both platforms | Its launch check reads the launcher and log; ciqkit proves the load from the screen, queues scripts and agents with priorities, and restores seeded source byte-exactly |
+| [andreycooper/connectiq-simulator-mcp](https://github.com/andreycooper/connectiq-simulator-mcp) | MCP server (Swift): build, run, unit tests, buttons, scripted sequences, screenshots, GPS, logs; macOS | Reads back which device actually loaded; a file lease gives one client the simulator at a time | ciqkit also runs on Windows, and orders waiting callers by priority with preemption instead of one lease holder at a time |
+| [idoo/connect-iq-mcp](https://github.com/idoo/connect-iq-mcp) | MCP server (Go): SDK builds, simulator run, input and screenshots (input and screenshots on macOS), and Connect IQ store tools | Store listings, reviews and publishing from an agent | Its store tools use the developer portal's private endpoints with a signed-in browser session; ciqkit automates no Garmin online service ([scope](docs/scope.md)) |
 | [garmin-documentation-mcp-server](https://github.com/ztuskes/garmin-documentation-mcp-server) | SDK docs over MCP from a local copy | Same idea as `tools/sdk-mcp` | `tools/sdk-mcp` indexes the SDK already installed, plus a curated list of Monkey C pitfalls |
 
 ## What is in the box
@@ -109,7 +112,7 @@ Try it on the example app, four commands (macOS, SDK installed, see
 pip install "ciqkit[sim,ocr] @ git+https://github.com/JohannesHoh/ciqkit"
 ciqkit new tictactoe --template tictactoe && cd tictactoe
 ciqkit doctor --project .
-ciqkit sim shots --all --native --out-dir shots   # first run starts the simulator
+ciqkit sim shots --all --out-dir shots   # first run starts the simulator
 ```
 
 ciqkit is not on PyPI yet, so it installs from GitHub. Once it is published,

@@ -29,17 +29,17 @@ Managed by `ciqkit init`; edit outside the markers, not inside.
 
 * **Verify every UI change on the simulator.** A build that compiles is not a
   screen that looks right. After changing anything drawn or any input handling:
-  `ciqkit sim shot NAME --native --anchor "TEXT THAT MUST BE ON SCREEN"`, then
+  `ciqkit sim shot NAME --anchor "TEXT THAT MUST BE ON SCREEN"`, then
   look at the PNG. An anchor that is not found means you are not on the screen
   you think you are. Screens listed in `ciqkit.toml` regenerate with
-  `ciqkit sim shots --all --native --out-dir shots`; check them with
+  `ciqkit sim shots --all --out-dir shots`; check them with
   `ciqkit layout shots` (add `--rect` for rectangular devices).
 * **Run the unit tests** with `ciqkit sim test`.
 * **Look APIs up, do not guess them.** Use the `garmin-sdk` MCP server
   (`garmin_lookup_api`, `garmin_search_sdk`, `garmin_get_device_info`). Before
   writing input, storage or drawing code, read the pitfalls with
   `garmin_get_gotchas`.
-* Never commit a framed screenshot (one taken without `--native`): it contains
+* Never commit a framed screenshot (one taken with `--framed`): it contains
   the device image from Garmin's SDK. Never commit a developer key.
 * `ciqkit doctor --project .` explains a build or simulator problem.
 {BLOCK_END}
@@ -60,7 +60,7 @@ _GITIGNORE_EQUIV = {"bin/": ("bin", "/bin", "/bin/"), "shots/": ("shots", "/shot
 WORKFLOW_PATH = ".github/workflows/ciqkit-checks.yml"
 WORKFLOW = """\
 # Static checks on committed baseline screenshots. No simulator needed: the
-# pictures are captured locally with `ciqkit sim shots --all --native` and
+# pictures are captured locally with `ciqkit sim shots --all` and
 # committed under baselines/ (one PNG per screen; never framed ones).
 name: ciqkit checks
 
@@ -341,7 +341,7 @@ def _plan_workflow(project: str) -> Change:
         return Change(WORKFLOW_PATH, "skip", note="exists; left untouched")
     return Change(WORKFLOW_PATH, "create", new=WORKFLOW,
                   note="layout + shot-score on baselines/ (create baselines/ with "
-                       "`ciqkit sim shots --all --native --out-dir baselines`)")
+                       "`ciqkit sim shots --all --out-dir baselines`)")
 
 
 # ── public API ─────────────────────────────────────────────────────────────

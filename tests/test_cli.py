@@ -187,10 +187,32 @@ def test_out_dir_reaches_the_shot_chunk(project, monkeypatch, tmp_path):
     assert _chunk(job, "shot").args["out_dir"] == str(tmp_path)
 
 
-def test_native_turns_off_framing(project, monkeypatch):
+def test_a_shot_is_native_unless_framed_is_asked_for(project, monkeypatch):
+    """The framed render contains Garmin's device artwork, so it is opt-in: a
+    user who commits whatever `sim shot` wrote must not commit Garmin's art."""
+    base = ["shot", "home", "--project", str(project), "--prg", "bin/App.prg"]
+    assert _chunk(_submitted(monkeypatch, base), "shot").args["frame"] is False
+    assert _chunk(_submitted(monkeypatch, base + ["--framed"]),
+                  "shot").args["frame"] is True
+
+
+def test_native_is_still_accepted(project, monkeypatch):
     job = _submitted(monkeypatch, ["shot", "home", "--project", str(project),
                                    "--prg", "bin/App.prg", "--native"])
     assert _chunk(job, "shot").args["frame"] is False
+
+
+def test_framed_and_native_are_exclusive(project, monkeypatch):
+    with pytest.raises(SystemExit):
+        _submitted(monkeypatch, ["shot", "home", "--project", str(project),
+                                 "--prg", "bin/App.prg", "--framed", "--native"])
+
+
+def test_framed_with_no_crop_saves_the_raw_window(project, monkeypatch):
+    job = _submitted(monkeypatch, ["shot", "home", "--project", str(project),
+                                   "--prg", "bin/App.prg", "--framed", "--no-crop"])
+    args = _chunk(job, "shot").args
+    assert args["frame"] is False and args["crop"] is False
 
 
 def test_urgent_raises_the_priority(project, monkeypatch):
