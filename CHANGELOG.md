@@ -213,6 +213,11 @@ has, install from a clone (`pip install -e ".[sim]"`).
 
 ### Fixed
 
+* `--fit` failed with "source menu did not open" once the Activity Data source
+  was "Data Simulation": its synthetic heart rate let an app start its session
+  at once, and the simulator greys out the source picker and Load File while
+  that timer runs. The FIT file is now loaded (not played) before the app is
+  pushed, an already-loaded file is not reloaded, and a locked panel says so.
 * Device-art framing cut a two-tone watch short: on venu3s dust rose / soft
   gold the dark pass found the black glass and bezel shading, cropped the
   bright left bezel rim flat and lost both band ends and the buttons. A light

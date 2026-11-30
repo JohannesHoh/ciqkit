@@ -261,8 +261,12 @@ class SimSession:
         did not start fails the load: the app is up but not fed the data the
         caller asked for, and a screenshot of that would be confidently wrong.
         """
-        res = self._load(app, prg, device, project, force, max_attempts, anchor,
-                         storage_start)
+        self._prime_fit = fit
+        try:
+            res = self._load(app, prg, device, project, force, max_attempts, anchor,
+                             storage_start)
+        finally:
+            self._prime_fit = None
         if fit:
             res["fit"] = self.fit_playback(fit)
         return res
@@ -287,6 +291,14 @@ class SimSession:
                 pass
         su.init(self.sdk, project or os.path.dirname(os.path.dirname(prg)))
         self.ensure(project or ".")
+        if getattr(self, "_prime_fit", None):
+            # Before the push: a stopped FIT feeds no heart rate, so the app
+            # cannot start a session that locks the Activity Data panel before
+            # playback is set up (fit_panel.prime_fit_source). Best effort --
+            # fit_playback after the load is what verifies.
+            pr = su.prime_fit_source(self._prime_fit)
+            if not pr.get("ok"):
+                log.info("FIT prime before push failed: %s", pr.get("reason"))
         self._loading_device = device
         try:
             return self._cold_load(app, prg, device, key, max_attempts, anchor,

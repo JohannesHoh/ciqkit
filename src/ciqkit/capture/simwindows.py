@@ -160,6 +160,15 @@ def parse_marked_item(text: str) -> str | None:
 #: label. Its data-source popup offers these entries (SDK 9.1.0).
 FIT_SOURCE_ITEM = "FIT/GPX Playable File"
 
+#: The simulator greys out Data Source and Load File while its activity timer
+#: runs -- i.e. once the app has started a recording session. On "Data
+#: Simulation" the sim feeds a heart rate at once, so an app that starts its
+#: session on the first HR locks the panel before any FIT can be chosen
+#: (BA3 watch film, 2026-11-30). prime_fit_source avoids that.
+FIT_LOCKED = ("ERR the Activity Data source is locked: the simulator's activity "
+              "timer is running (the app started a session before the FIT file "
+              "was loaded)")
+
 #: AppleScript handler: the 1-based index of the Activity Data window, or 0.
 #: Re-run before every action -- opening the popup or a file panel reorders
 #: System Events' window list, so a reference to "window N" goes stale.
@@ -189,6 +198,7 @@ FIT_LOAD_SCRIPT = (_FIT_HANDLER +
                    '  end if\n'
                    '  if my winIx() is 0 then return "ERR no Activity Data window"\n'
                    f'  if (value of pop up button 1 of window (my winIx())) is not "{FIT_SOURCE_ITEM}" then\n'
+                   f'    if not (enabled of pop up button 1 of window (my winIx())) then return "{FIT_LOCKED}"\n'
                    '    set opened to false\n'
                    '    repeat with attempt from 1 to 2\n'
                    '      click pop up button 1 of window (my winIx())\n'
@@ -207,6 +217,7 @@ FIT_LOAD_SCRIPT = (_FIT_HANDLER +
                    f'    click menu item "{FIT_SOURCE_ITEM}" of menu 1 of pop up button 1 of window (my winIx())\n'
                    '    delay 0.8\n'
                    '  end if\n'
+                   f'  if not (enabled of button "Load File" of window (my winIx())) then return "{FIT_LOCKED}"\n'
                    '  click button "Load File" of window (my winIx())\n'
                    '  delay 1.3\n'
                    '  keystroke "g" using {command down, shift down}\n'

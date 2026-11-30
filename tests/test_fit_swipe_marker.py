@@ -101,14 +101,51 @@ def test_fit_playback_fails_when_clock_never_advances(monkeypatch, tmp_path):
 
 
 def test_fit_playback_fails_when_the_panel_took_another_file(monkeypatch, tmp_path):
-    path, _ = _drive(monkeypatch, tmp_path, [_state("/other/b.fit", 0)])
+    path, _ = _drive(monkeypatch, tmp_path, [_state("/other/b.fit", 0)] * 2)
     r = su.start_fit_playback(path)
     assert not r["ok"] and "not the requested file" in r["reason"]
 
 
 def test_fit_playback_reports_a_failed_load_script(monkeypatch, tmp_path):
-    path, _ = _drive(monkeypatch, tmp_path, [], load="ERR no Activity Data window")
+    path, _ = _drive(monkeypatch, tmp_path, ["ERR no Activity Data window"],
+                     load="ERR no Activity Data window")
     assert "no Activity Data window" in su.start_fit_playback(path)["reason"]
+
+
+def test_a_file_already_in_the_panel_is_not_loaded_again(monkeypatch, tmp_path):
+    """Load File is greyed out once the app's session runs; a primed file must
+    not need it."""
+    p = str(tmp_path / "a.fit")
+    path, calls = _drive(monkeypatch, tmp_path, [_state(p, 0), _state(p, 3), "OK"],
+                         load="ERR must not run")
+    r = su.start_fit_playback(path)
+    assert r["ok"] and calls == ["state", "play", "close"]
+
+
+def test_a_locked_panel_says_why(monkeypatch, tmp_path):
+    path, _ = _drive(monkeypatch, tmp_path, ["SRC=Data Simulation\n"], load=sw.FIT_LOCKED)
+    r = su.start_fit_playback(path)
+    assert not r["ok"] and "activity timer is running" in r["reason"]
+
+
+def test_prime_loads_without_playing_and_closes_the_panel(monkeypatch, tmp_path):
+    p = str(tmp_path / "a.fit")
+    path, calls = _drive(monkeypatch, tmp_path, ["SRC=Data Simulation\n", _state(p, 0), "OK"])
+    assert su.prime_fit_source(path)["ok"]
+    assert calls == ["state", "state", "close"]           # never "play"
+
+
+def test_load_primes_the_fit_before_the_push(monkeypatch):
+    """The prime must happen inside _load (after the sim is up, before the
+    push); load() hands it the path and clears it afterwards."""
+    s = SimSession.__new__(SimSession)
+    seen = []
+    monkeypatch.setattr(SimSession, "_load",
+                        lambda self, *a: seen.append(self._prime_fit) or {"ok": True})
+    monkeypatch.setattr(su, "start_fit_playback", lambda p: {"ok": True, "file": p})
+    s.load("app", "/x.prg", fit="/r/a.fit")
+    s.load("app", "/x.prg")
+    assert seen == ["/r/a.fit", None] and s._prime_fit is None
 
 
 def test_load_with_fit_starts_playback_after_the_load(monkeypatch):

@@ -79,7 +79,7 @@ from .framing import (               # noqa: F401  -- re-exported API
 from .fit_panel import (             # noqa: F401  -- re-exported API
     FIT_STAGE_DIR, _BLE_MENU, _fit_osascript, read_fit_playback,
     read_phone_connection, set_phone_connection, stage_fit_for_panel,
-    start_fit_playback,
+    prime_fit_source, start_fit_playback,
 )
 from .simctl import (                # noqa: F401  -- re-exported API
     _MONKEYDO_CHILDREN, _kill_monkeydo_trees_win, _kill_orphan_monkeydo,

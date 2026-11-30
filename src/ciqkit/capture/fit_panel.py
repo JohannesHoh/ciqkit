@@ -117,6 +117,45 @@ def stage_fit_for_panel(path: str, stage_dir: str = None) -> str:
     return dst
 
 
+def _load_fit_file(path: str) -> dict:
+    """Pick the FIT/GPX source and load ``path`` (already staged) unless the
+    panel already shows it; verified by the panel naming the file. Does not
+    press play. Returns the panel state, or {error}."""
+    st = _su()._fit_osascript(_sw.FIT_STATE_SCRIPT, "state")
+    if not st.get("error") and st.get("file") == path:
+        return st
+    r = _su().subprocess.run(["osascript", "-e", _sw.FIT_LOAD_SCRIPT, "--", path],
+                             capture_output=True, text=True, timeout=60)
+    if r.returncode != 0 or r.stdout.strip().startswith("ERR"):
+        out = (r.stdout or r.stderr).strip()
+        return {"error": (out[3:].strip() if out.startswith("ERR") else out) or "load script failed"}
+    st = _su()._fit_osascript(_sw.FIT_STATE_SCRIPT, "state")
+    if not st.get("error") and st.get("file") != path:
+        return {"error": f"the playback window shows {st.get('file')!r}, not the "
+                         f"requested file (the file panel did not take the path)"}
+    return st
+
+
+def prime_fit_source(path: str) -> dict:
+    """Load ``path`` into Simulation > Activity Data WITHOUT playing it, then
+    close the panel. Run before the app is pushed: with a loaded-but-stopped
+    FIT the sim feeds no heart rate, so an app cannot start its session (and
+    lock the panel, see simwindows.FIT_LOCKED) before playback is set up.
+    Returns {ok, reason?}. macOS only; best effort."""
+    path = os.path.abspath(os.path.expanduser(path))
+    if not _su().IS_MAC or not os.path.isfile(path):
+        return {"ok": False, "reason": "macOS only / no such file"}
+    path = _su().stage_fit_for_panel(path)
+    try:
+        st = _load_fit_file(path)
+    except _su().subprocess.TimeoutExpired:
+        return {"ok": False, "reason": "System Events did not answer"}
+    if st.get("error"):
+        return {"ok": False, "reason": st["error"]}
+    _su()._fit_osascript(_sw.FIT_STATE_SCRIPT, "close")
+    return {"ok": True}
+
+
 def start_fit_playback(path: str, advance_s: float = 12.0,
                        close_window: bool = True) -> dict:
     """Simulation > Activity Data > FIT/GPX Playable File: load ``path`` and press
@@ -135,18 +174,9 @@ def start_fit_playback(path: str, advance_s: float = 12.0,
         return res
     path = _su().stage_fit_for_panel(path)
     try:
-        r = _su().subprocess.run(["osascript", "-e", _sw.FIT_LOAD_SCRIPT, "--", path],
-                           capture_output=True, text=True, timeout=60)
-        if r.returncode != 0 or r.stdout.strip().startswith("ERR"):
-            res["reason"] = (r.stdout or r.stderr).strip() or "load script failed"
-            return res
-        st = _su()._fit_osascript(_sw.FIT_STATE_SCRIPT, "state")
+        st = _load_fit_file(path)
         if st.get("error"):
             res["reason"] = st["error"]
-            return res
-        if st.get("file") != path:
-            res["reason"] = (f"the playback window shows {st.get('file')!r}, not the "
-                             f"requested file (the file panel did not take the path)")
             return res
         res["total_s"] = st.get("total_s")
         st = _su()._fit_osascript(_sw.FIT_STATE_SCRIPT, "play")
