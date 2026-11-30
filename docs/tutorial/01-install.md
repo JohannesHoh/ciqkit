@@ -37,16 +37,29 @@ The other extras are listed in [../install.md](../install.md#2-install-ciqkit).
 
 ## macOS permissions
 
-ciqkit moves and reads the simulator window, so macOS must allow it. Open
-**System Settings → Privacy & Security** and turn on, for **the terminal or
-editor you run ciqkit from** (Terminal, iTerm, VS Code...):
+ciqkit moves and reads the simulator window, so macOS must allow it. Give
+ciqkit its own entry in the privacy settings, so the permission holds whether
+you start it from a terminal, an editor or an agent:
 
-* **Accessibility**, and also `/usr/bin/osascript` under Accessibility;
-* **Screen Recording**, because screenshots are screen grabs.
+```bash
+ciqkit mac-app install    # builds ~/Applications/ciqkit.app (needs clang)
+ciqkit mac-app request    # macOS lists ciqkit and may ask on screen
+```
 
-Then quit that app completely (Cmd-Q) and reopen it; a running program does
-not see a new permission. Skipping this is the most common cause of a
-misleading "simulator did not start".
+Then open **System Settings → Privacy & Security** and switch on **ciqkit**
+under **Accessibility** and under **Screen & System Audio Recording**. Check:
+
+```bash
+ciqkit mac-app status     # both should say "allowed"
+```
+
+If one still says NOT allowed with its switch on, run `ciqkit mac-app reset`
+and switch on the entry it lists afresh. Skipping all this is the most common
+cause of a misleading "simulator did not start".
+
+No `clang`? Run `xcode-select --install`, or grant the terminal instead (see
+[../install.md](../install.md#3-macos-permissions)); that grant is lost
+whenever something else, such as an agent, starts ciqkit.
 
 ## A developer key
 
@@ -75,7 +88,8 @@ what it flags before going on; the troubleshooting list in
 ## What you learned
 
 * ciqkit needs Garmin's SDK, installed by you, plus Python 3.11+.
-* The terminal needs Accessibility and Screen Recording permission.
+* On macOS, `ciqkit mac-app install` gives ciqkit its own Accessibility and
+  Screen Recording entries, and `ciqkit mac-app status` confirms them.
 * `ciqkit keygen` makes your signing key and `ciqkit doctor` checks the setup.
 
 Next: [2. Run the example](02-run-the-example.md). Reference version of this

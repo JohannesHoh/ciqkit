@@ -230,3 +230,88 @@ def test_without_a_certificate_it_signs_ad_hoc_and_says_so(app, monkeypatch, tmp
     said = []
     assert macapp.install(py, warn=said.append) == (path, False)
     assert said and "ad-hoc" in said[0]
+
+
+# ── first-run guidance ───────────────────────────────────────────────────────
+class _FakeClient:
+    jobs: list = []
+    stopped: list = []
+    perms = {"accessibility": True, "screen_recording": False}
+
+    def __init__(self, autospawn=True):
+        pass
+
+    def status(self):
+        return {"jobs": self.jobs}
+
+    def shutdown(self):
+        self.stopped.append(True)
+
+    def ping(self):
+        return {"as_app": True}
+
+    def preflight(self, request=False):
+        return dict(self.perms)
+
+
+@pytest.fixture
+def cli(monkeypatch):
+    from ciqkit import macapp_cli
+    from ciqkit.sim import client
+    _FakeClient.jobs, _FakeClient.stopped = [], []
+    monkeypatch.setattr(client, "Client", _FakeClient)
+    monkeypatch.setattr(macapp, "installed_for_me", lambda: True)
+    monkeypatch.setattr(macapp, "info", lambda: {"CIQKitPython": "/py",
+                                                 "CIQKitSigning": "ABCDEF0123456789"})
+    ran = []
+    monkeypatch.setattr(macapp_cli.subprocess, "run",
+                        lambda argv, **kw: ran.append(argv) or
+                        subprocess.CompletedProcess(argv, 0, "", ""))
+    return macapp_cli, ran
+
+
+def test_status_names_the_reset_for_a_switch_that_does_not_take(cli, capsys):
+    macapp_cli, _ran = cli
+    assert macapp_cli.main(["status"]) == 1
+    out = capsys.readouterr().out
+    assert "screen_recording: NOT allowed" in out
+    assert "ciqkit mac-app reset" in out
+
+
+def test_reset_clears_only_ciqkits_entries_and_asks_again(cli, capsys):
+    macapp_cli, ran = cli
+    macapp_cli.main(["reset"])
+    assert ran == [["tccutil", "reset", s, macapp.BUNDLE_ID]
+                   for s in ("Accessibility", "ScreenCapture")]
+    assert _FakeClient.stopped == [True]
+
+
+def test_reset_never_stops_a_broker_with_work_in_hand(cli, capsys):
+    macapp_cli, ran = cli
+    _FakeClient.jobs = [{"state": "done"}, {"state": "running"}]
+    assert macapp_cli.main(["reset"]) == 1
+    assert _FakeClient.stopped == []
+    assert "sim shutdown" in capsys.readouterr().err
+
+
+def test_doctor_without_the_app_checks_screen_recording_and_points_at_it(monkeypatch):
+    from ciqkit import doctor
+    from ciqkit.sim import preflight
+    monkeypatch.setattr(doctor.sys, "platform", "darwin")
+    monkeypatch.setattr(macapp, "installed_for_me", lambda: False)
+    monkeypatch.setattr(preflight, "check_once", lambda: {"warnings": []})
+    monkeypatch.setattr(doctor, "_own_permissions", lambda: {"screen_recording": True})
+    assert "mac-app install" in doctor._preflight()["warnings"][-1]
+    monkeypatch.setattr(doctor, "_own_permissions", lambda: {"screen_recording": False})
+    with pytest.raises(preflight.PreflightError, match="mac-app install"):
+        doctor._preflight()
+
+
+def test_doctor_off_macos_adds_nothing(monkeypatch):
+    from ciqkit import doctor
+    from ciqkit.sim import preflight
+    monkeypatch.setattr(doctor.sys, "platform", "win32")
+    monkeypatch.setattr(macapp, "installed_for_me", lambda: False)
+    monkeypatch.setattr(preflight, "check_once", lambda: {"warnings": []})
+    monkeypatch.setattr(doctor, "_own_permissions", lambda: pytest.fail("asked macOS"))
+    assert doctor._preflight() == {"warnings": []}

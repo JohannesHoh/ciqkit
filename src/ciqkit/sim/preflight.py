@@ -175,12 +175,12 @@ def _check_accessibility(warnings):
             "  Window control and taps will silently fail, and the symptom looks\n"
             "  exactly like 'the simulator did not start'.\n"
             "  Grant it: System Settings -> Privacy & Security -> Accessibility.\n"
-            + ("  Switch on ciqkit there."
+            + ("  Switch on ciqkit there. Already on? Run `ciqkit mac-app reset`."
                if os.environ.get("CIQKIT_APP") == "1" else
-               "  Enable BOTH the terminal or editor that runs this process AND\n"
-               "  /usr/bin/osascript, then fully quit and reopen that app.\n"
-               "  Or run `ciqkit mac-app install`, so ciqkit is listed by its own "
-               "name."))
+               "  Recommended: `ciqkit mac-app install`, then `ciqkit mac-app request`,\n"
+               "  so ciqkit is listed by its own name and the grant lasts.\n"
+               "  Or enable BOTH the terminal or editor that runs this process AND\n"
+               "  /usr/bin/osascript, then fully quit and reopen that app."))
     # Any other rc (e.g. no front window right now) is not an Accessibility fail.
 
 

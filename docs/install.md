@@ -41,37 +41,54 @@ useful. That is intentional: the base install has zero dependencies.
 On Windows, quote the extras with double quotes as above: single quotes are
 passed to pip literally by `cmd.exe` and PowerShell.
 
-## 3. macOS: grant Accessibility permission
+## 3. macOS permissions
 
-ciqkit positions and reads the simulator window through AppleScript. Without
-the Accessibility grant, every one of those calls fails with error `-25211`,
-window lookup returns nothing, and the symptom is a misleading
-`simulator did not start`.
+ciqkit positions and reads the simulator window through AppleScript and
+captures it from the screen, so macOS has to allow both: **Accessibility** and
+**Screen & System Audio Recording**. Without Accessibility every window call
+fails with error `-25211` and the symptom is a misleading
+`simulator did not start`; without Screen Recording captures come back without
+the app in them.
 
-**System Settings → Privacy & Security → Accessibility**, then enable **both**:
+### Recommended: ciqkit.app
 
-* the terminal or editor you run ciqkit from (Terminal, iTerm, VS Code, …), and
-* `/usr/bin/osascript`
-
-Then fully quit and reopen that app — a running process does not pick up a new
-grant.
-
-### Or: list ciqkit under its own name
-
-The grant above goes to whatever started ciqkit, and covers everything else that
-program runs. Started by a background service, that is `node` or `Python`, and
-it can change with every restart. To have macOS list **ciqkit** instead:
+macOS grants these to whatever started the program. Run from a terminal, that
+is the terminal; started by an agent or a background service, it is `node` or
+`Python`, and it changes with every restart. So give ciqkit an entry of its own:
 
 ```bash
 ciqkit mac-app install    # builds ~/Applications/ciqkit.app (needs clang)
-ciqkit mac-app request    # macOS lists it; switch it on in System Settings
-ciqkit mac-app status
+ciqkit mac-app request    # macOS lists ciqkit; it may ask on screen
 ```
 
 Switch on `ciqkit` under **Accessibility** and **Screen & System Audio Recording**
-(macOS also asks once whether it may control System Events), then run
-`ciqkit sim shutdown` so the next job starts a broker with the new permission. The
-broker runs through the app from then on; `ciqkit mac-app uninstall` undoes it.
+(macOS also asks once whether it may control System Events), then:
+
+```bash
+ciqkit mac-app status     # both "allowed"
+```
+
+The broker runs through the app from then on; `ciqkit mac-app uninstall` undoes it.
+
+If `mac-app status` still says NOT allowed with the switch on, the entry belongs
+to an earlier build of the app (an ad-hoc one, or a deleted certificate), and
+flipping it does nothing. `ciqkit mac-app reset` clears ciqkit's entries (only
+those, through `tccutil reset`), restarts an idle broker and has macOS list it
+afresh; switch the new entry on.
+
+### Or: grant the terminal
+
+Without `clang`, or if you only ever run ciqkit by hand from one terminal:
+**System Settings → Privacy & Security**, and for the terminal or editor you run
+ciqkit from (Terminal, iTerm, VS Code, …) switch on
+
+* **Accessibility**, and `/usr/bin/osascript` there too, and
+* **Screen & System Audio Recording**.
+
+Then fully quit and reopen that app — a running process does not pick up a new
+grant. This grant does not reach a broker an agent starts.
+
+### About the app
 
 The app runs one fixed interpreter and module and is not a sandbox: anything
 that runs as you and can edit ciqkit's files can still use its permission.
@@ -83,16 +100,6 @@ keys the permission on that certificate, so rebuilding the app (another
 interpreter, a ciqkit update, `--force`) keeps it. Deleting that folder makes a
 new certificate, and macOS asks again. If signing fails, `install` says so and
 signs ad-hoc: that app loses its permissions on every rebuild.
-
-If `mac-app status` still says NOT allowed with the switch on, the entry belongs
-to an earlier build of the app (an ad-hoc one, or a deleted certificate), and
-flipping it does nothing. Clear ciqkit's entries and ask again:
-
-```bash
-tccutil reset Accessibility io.github.johanneshoh.ciqkit
-tccutil reset ScreenCapture io.github.johanneshoh.ciqkit
-ciqkit sim shutdown && ciqkit mac-app request
-```
 
 ## 3. Windows
 
@@ -149,8 +156,10 @@ The SDK Manager has not installed an SDK, or it went somewhere unusual. Set
 `CIQ_HOME=/path/to/connectiq-sdk-...`.
 
 **`macOS Accessibility permission is missing`**
-See step 3. If you already granted it, quit the terminal app completely
-(⌘Q, not just closing the window) and reopen.
+See step 3. With ciqkit.app, `ciqkit mac-app status` says which switch is
+missing, and `ciqkit mac-app reset` fixes one that is on but not taking. With a
+terminal grant, quit the terminal app completely (⌘Q, not just closing the
+window) and reopen.
 
 **`simulator did not start (timeout)`**
 macOS: almost always one of the Accessibility grant (above), or running over

@@ -111,6 +111,20 @@ def broker_install_check(reply: dict, own_install: str) -> dict | None:
                   f"{own_install}; run `ciqkit sim shutdown` to start this one")
 
 
+def _own_permissions() -> dict:
+    """macOS' answers for this process, asked from a child (see macperm_cli)."""
+    import json
+    import subprocess
+    from . import macperm_cli
+    try:
+        r = subprocess.run([sys.executable, "-I", "-m", macperm_cli.__name__],
+                           capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL)
+        return json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
 def _preflight() -> dict:
     """The broker's preflight when it runs as ciqkit.app, else this process's own.
 
@@ -119,7 +133,25 @@ def _preflight() -> dict:
     from . import macapp
     from .sim import preflight
     if not macapp.installed_for_me():
-        return preflight.check_once()
+        res = preflight.check_once()
+        if sys.platform != "darwin":
+            return res
+        # Without the app, the grants go to whatever starts the broker: this
+        # terminal now, `node` or Python when an agent starts it. Screen
+        # Recording was never checked on this path, so a newcomer whose
+        # terminal lacked it saw "no face detected" instead of a doctor FAIL.
+        if _own_permissions().get("screen_recording") is False:
+            raise preflight.PreflightError(
+                "macOS Screen Recording is not allowed for the program running this.\n"
+                "  Recommended: `ciqkit mac-app install`, then `ciqkit mac-app request`\n"
+                "  (macOS then lists ciqkit itself, and the grant lasts).\n"
+                "  Or: System Settings > Privacy & Security > Screen & System Audio\n"
+                "  Recording, for this terminal or editor; then quit and reopen it.")
+        return {"warnings": [*res.get("warnings", []),
+                             "ciqkit.app is not installed, so macOS' permissions go to "
+                             "whatever starts the broker (this terminal, or node/Python "
+                             "under an agent) and are lost when that changes; run "
+                             "`ciqkit mac-app install`"]}
     from .sim.client import Client
     try:
         rep = Client().preflight()
@@ -133,7 +165,8 @@ def _preflight() -> dict:
     if rep.get("screen_recording") is False:
         raise preflight.PreflightError(
             "macOS Screen Recording is not allowed for ciqkit: System Settings > "
-            "Privacy & Security > Screen & System Audio Recording.")
+            "Privacy & Security > Screen & System Audio Recording. Already on? "
+            "Run `ciqkit mac-app reset`.")
     return {"warnings": warnings}
 
 

@@ -30,6 +30,12 @@ has, install from a clone (`pip install -e ".[sim]"`).
   self-signed certificate ciqkit keeps in a keychain of its own, so rebuilding
   it (another Python, a newer ciqkit) keeps the permissions; an ad-hoc signature
   lost them on every rebuild.
+* macOS first run: the tutorial, README and install guide now lead with
+  `ciqkit mac-app install`/`request`/`status` instead of granting the terminal,
+  whose grant does not reach a broker an agent starts. `ciqkit mac-app reset`
+  clears ciqkit's privacy entries when a switch is on but not taking (an entry
+  from an earlier build), and `mac-app status` points at it. Without the app,
+  `ciqkit doctor` now also checks Screen Recording and recommends the app.
 * macOS capture reads the simulator window's own drawing
   (`CGWindowListCreateImage` with the window id) instead of an on-screen
   region, so another app's window over the simulator can no longer end up in
