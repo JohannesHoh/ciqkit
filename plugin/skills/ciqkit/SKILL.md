@@ -74,12 +74,12 @@ On Windows a locked session drops input; gestures then fail outright.
 
 The developer can say "hands off, I'm using the computer" (`ciqkit hold`).
 Then the broker runs nothing and keeps your queued job. The MCP tools return
-at once with `{ok: false, code: "held", job_id, still_queued: true, until, hold}`.
+at once with `{ok: false, code: "held", job_id, still_queued: true, hold: {until_local, resume_in_s, mode, reason}, note}`.
 
 * Do not retry, and do not resubmit the job: it is still queued.
 * Do not try `ciqkit resume`. Only the developer lifts a hold.
-* Do other work. If `until` is set, call `ciqsim_wait {job_id}` after that
-  time. If the hold is open-ended (`until` null), tell the developer what is
+* Do other work. If `hold.until_local` is set, call `ciqsim_wait {job_id}` after that
+  time. If the hold is open-ended (`hold.until_local` null), tell the developer what is
   waiting and stop.
 * `code: "user_stopped"` means the developer stopped the simulator and dropped
   the queue. Report what did not run and stop; do not resubmit.

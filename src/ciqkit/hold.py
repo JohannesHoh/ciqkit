@@ -11,6 +11,7 @@ tool. Never writes to stdout and never exits: callers decide what to do.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -67,7 +68,23 @@ class Hold:
         return d
 
 
+_vetted: set[str] = set()
+
+
 def path() -> str:
+    """Where the hold file is. Cheap: the runtime dir is ownership-checked once
+    per process (per resolved base dir), not on every call -- check() runs per
+    gesture, and on Windows runtime_dir() rewrites the dir's DACL each time.
+    Writers go through :func:`_write_path`, which re-checks in full."""
+    base = paths._base_dir()
+    if base not in _vetted:
+        paths.runtime_dir()
+        _vetted.add(base)
+    return os.path.join(base, "sim.hold")
+
+
+def _write_path() -> str:
+    """The hold file's path with the full private-dir check (writes are rare)."""
     return os.path.join(paths.runtime_dir(), "sim.hold")
 
 
@@ -80,6 +97,11 @@ def _from_dict(d: dict) -> Hold:
         until = None
     else:
         until = float(until)
+        if not math.isfinite(until):
+            # NaN fails every comparison (it would read as expired and be
+            # deleted); inf cannot be formatted. Both are a corrupt file, and a
+            # corrupt file is held (the caller's ValueError -> _unreadable).
+            raise ValueError(f"until must be finite, not {until!r}")
     return Hold(until=until, mode=mode, reason=str(d.get("reason") or ""),
                 who=str(d.get("who") or "user"), since=float(d.get("since") or 0.0))
 
@@ -122,20 +144,41 @@ def current(now: float | None = None) -> Hold | None:
     h = _read(p)
     if h is None or h.until is None or h.until > now:
         return h
-    # Expired: tidy up best-effort. Re-read first so a new hold set meanwhile
-    # is not deleted; a lost race with another deleter is harmless.
-    again = _read(p)
-    if again is not None and (again.until is None or again.until > now):
-        return again
+    # Expired: tidy up best-effort. Never `unlink(p)` after a re-read: a hold
+    # set between the read and the unlink would be deleted. Move the file aside
+    # (atomic), judge what was really moved, and put it back if it is live.
+    tomb = f"{p}.expired.{os.getpid()}.{time.monotonic_ns()}"
     try:
-        os.unlink(p)
+        os.rename(p, tomb)
     except OSError:
-        pass  # someone else removed it first, or it is locked: either way it is expired
+        # Gone already (someone else tidied), or locked (Windows): expired either way.
+        return None
+    moved = _read(tomb)
+    if moved is not None and (moved.until is None or moved.until > now):
+        # Not the expired one after all: a new hold landed before the rename.
+        try:
+            os.link(tomb, p)            # no-clobber: an even newer hold at p wins
+        except FileExistsError:
+            moved = _read(p) or moved
+        except OSError:
+            try:
+                os.replace(tomb, p)     # no hard links on this filesystem
+            except OSError:
+                pass  # tombstone is dropped below; the hold's owner rewrites it
+        try:
+            os.unlink(tomb)
+        except OSError:
+            pass  # already moved back by the replace
+        return moved
+    try:
+        os.unlink(tomb)
+    except OSError:
+        pass  # tombstone already gone
     return None
 
 
 def _write(h: Hold) -> None:
-    p = path()
+    p = _write_path()
     body = json.dumps(h.to_dict(), sort_keys=True).encode("utf-8")
     fd, tmp = tempfile.mkstemp(prefix=".sim.hold.", dir=os.path.dirname(p))
     try:
@@ -171,6 +214,8 @@ def set_hold(*, seconds: float | None = None, until: float | None = None,
         end = now + seconds
     else:
         end = float(until)
+    if end is not None and not math.isfinite(end):
+        raise ValueError("the hold's end must be a finite time")
     h = Hold(until=end, mode=mode, reason=reason, who=who, since=now)
     _write(h)
     return h

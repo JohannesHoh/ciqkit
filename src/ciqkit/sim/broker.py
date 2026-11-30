@@ -341,6 +341,12 @@ class Broker:
             if self._held_key is not None:
                 self._end_hold()
             with self.cond:
+                # SUBMIT freezes a job's aging from its own read of the hold
+                # file; if the hold ended before this thread ever entered it,
+                # _end_hold never runs and nothing else would thaw that job.
+                for j in self._non_terminal():
+                    if j.aging_frozen:
+                        j.thaw_aging()
                 self._reap_old_jobs_locked()
                 self._fail_seed_gated_locked()
                 job = self._runnable()
@@ -750,6 +756,12 @@ class Broker:
         held = None
         if not alive and "e" in box:
             held = _held_cause(box["e"]) or self._current_hold()
+        elif not alive and chunk.kind == ChunkKind.TEST_BATCH:
+            # run_tests has no hold check of its own: a suite that came back
+            # not-ok while a hold is active was the user's interference.
+            r = box.get("r")
+            if not isinstance(r, dict) or not r.get("ok"):
+                held = self._current_hold()
         elif alive:
             # Out of time under a hold that began mid-chunk: the verify polls
             # that used to run to the end of max_s were the hold's doing.

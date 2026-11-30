@@ -269,3 +269,57 @@ def test_gui_side_effects_refuse_a_held_simulator(monkeypatch):
     with pytest.raises(hold.SimulatorHeld):
         s._push("venu3", "x.prg")
     assert ran == []
+
+
+def test_non_finite_until_reads_as_held_not_expired():
+    for lit in ("NaN", "Infinity", "-Infinity"):
+        with open(hold.path(), "wb") as f:
+            f.write((f'{{"mode": "pause", "until": {lit}, "since": 1}}').encode())
+        h = hold.current()
+        assert h is not None and h.indefinite, lit
+        assert "unreadable hold file" in h.reason
+        assert os.path.exists(hold.path()), "a corrupt hold must not be deleted"
+        hold.describe(h)
+    with pytest.raises(ValueError):
+        hold.set_hold(until=float("inf"))
+
+
+def test_expiry_cleanup_never_deletes_a_hold_set_in_between(monkeypatch):
+    h = hold.set_hold(seconds=60)
+    real_read = hold._read
+    calls = []
+
+    def racing_read(p):
+        r = real_read(p)
+        if not calls:                       # the first read sees the expired hold...
+            calls.append(1)
+            hold.set_hold(indefinite=True, reason="new")   # ...then the user sets another
+        return r
+    monkeypatch.setattr(hold, "_read", racing_read)
+    got = hold.current(now=h.until + 1)
+    assert got is not None and got.reason == "new"
+    monkeypatch.setattr(hold, "_read", real_read)
+    assert hold.current().reason == "new"
+    assert [n for n in os.listdir(os.path.dirname(hold.path())) if ".expired." in n] == []
+
+
+def test_check_does_not_recheck_the_runtime_dir_each_call(monkeypatch):
+    hold.path()                             # vets this process's dir once
+    from ciqkit import paths
+    monkeypatch.setattr(paths, "runtime_dir",
+                        lambda: pytest.fail("runtime_dir() called per check"))
+    for _ in range(3):
+        hold.check()
+
+
+def test_simport_start_refuses_a_held_simulator(monkeypatch, capsys):
+    from ciqkit.sim import simport
+    hold.set_hold(indefinite=True)
+    monkeypatch.setattr(simport, "status", lambda: simport.Status())
+    monkeypatch.setattr("ciqkit.sim.preflight.detect_sdk", lambda: "/sdk")
+    monkeypatch.setattr(simport.subprocess, "Popen",
+                        lambda *a, **k: pytest.fail("launched under a hold"))
+    monkeypatch.setattr("ciqkit._compat.detached_popen",
+                        lambda *a, **k: pytest.fail("launched under a hold"))
+    assert simport.main(["--start"]) == 75
+    assert "not launching" in capsys.readouterr().out

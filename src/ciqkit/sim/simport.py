@@ -247,6 +247,8 @@ def wait_for_port(timeout: float = 20.0, poll: float = 0.5) -> Status:
 def launch(sdk: str) -> None:
     """Start the simulator the one way macOS accepts (LaunchServices; a direct
     Popen of the binary aborts as a background process)."""
+    from .. import hold
+    hold.check()     # starting the simulator opens a window under the person's hands
     app = os.path.join(sdk, "bin", "ConnectIQ.app")
     if sys.platform == "darwin" and os.path.isdir(app):
         subprocess.Popen(["open", "-a", app],
@@ -448,7 +450,12 @@ def main(argv=None) -> int:
             print(f"simport: simulator not running (last crash: {st.recent_crash}); launching it.")
         else:
             print("simport: simulator not running; launching it.")
-        launch(sdk)
+        from .. import hold
+        try:
+            launch(sdk)
+        except hold.SimulatorHeld as exc:
+            print(f"simport: not launching the simulator: {exc}")
+            return 75           # EX_TEMPFAIL, as the other held paths exit
         st = wait_for_port(max(a.wait, 30.0))
         if st.reachable:
             # The port is bound before the device UI is ready to take an app.

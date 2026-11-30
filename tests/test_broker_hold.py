@@ -459,3 +459,30 @@ def test_a_stop_set_while_idle_closes_the_simulator_at_once_and_only_once(broker
     _wait_for(lambda: fake.quits == 1, what="the idle Stop closing the simulator")
     time.sleep(0.3)
     assert fake.quits == 1
+
+
+def test_a_test_batch_returning_not_ok_under_a_hold_is_kept_not_failed(broker):
+    class S(HoldSession):
+        def run_tests(self, prg, device="venu3", timeout_s=300):
+            hold.set_hold(indefinite=True)      # the user takes the machine mid-run
+            return {"ok": False, "reason": "the simulator was interfered with"}
+    b, fake = broker(S())
+    j = _submit(b, Job(app="t", label="T", priority=Priority.NORMAL, chunks=[
+        Chunk(ChunkKind.TEST_BATCH, {"prg": "x.prg"}, expected_s=0.1, max_s=5)]))
+    _wait_for(lambda: j.state == JobState.PAUSED, what="the test job kept")
+    with b.lock:
+        assert j.error is None and j.chunk_ix == 0 and not j.results
+
+
+def test_a_job_submitted_under_a_hold_that_ended_unseen_is_thawed(broker, monkeypatch):
+    monkeypatch.setattr(Job, "AGING_S", 0.1)
+    b, fake = broker()
+    hold.set_hold(indefinite=True)
+    j = _submit(b, _job("Z", n_acts=0, prio=Priority.BATCH))   # frozen at SUBMIT
+    hold.clear()                                                # scheduler never entered it
+    with b.cond:
+        j.freeze_aging()
+        b._held_key = None
+        b.cond.notify_all()
+    assert _wait_done(b, j.id).state == JobState.DONE
+    assert not j.aging_frozen
