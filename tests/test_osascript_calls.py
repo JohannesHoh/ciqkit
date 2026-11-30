@@ -21,6 +21,11 @@ def calls(monkeypatch):
     monkeypatch.setattr(su.time, "sleep", lambda *_: None)
     # os.getuid does not exist on Windows, where this fixture still fakes macOS
     monkeypatch.setattr(os, "getuid", lambda: 501, raising=False)
+    # The faked uid makes paths.runtime_dir() refuse the (real-uid-owned) test
+    # runtime dir, so the user-hold check every gesture now makes would raise --
+    # on CI's uid 1001, not on a Mac where 501 is real. The hold has its own
+    # tests (test_hold*.py); here it is simply "not held".
+    monkeypatch.setattr(su._hold, "check", lambda: None)
     return seen
 
 
