@@ -571,3 +571,84 @@ def test_a_restart_keeps_a_disconnected_phone(monkeypatch):
     monkeypatch.setattr(su, "read_phone_connection", lambda: "Connected")
     s.restart()
     assert set_to == []
+
+
+def test_adb_forward_live_is_a_listener_on_the_adb_port(monkeypatch):
+    import socket
+    from ciqkit.capture import fit_panel
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    monkeypatch.setattr(fit_panel, "ADB_PORT", srv.getsockname()[1])
+    try:
+        assert su.adb_forward_live()
+    finally:
+        srv.close()
+    assert not su.adb_forward_live()
+
+
+def test_a_launch_drops_a_phone_link_no_adb_stands_behind(monkeypatch):
+    """"Connected" with nothing on port 7381 only ever raises the app-modal
+    "no data connection" alert, once per sync. A live adb forward is someone
+    testing a real phone, and the link is never switched *to* Connected."""
+    from ciqkit.capture import fit_panel
+    set_to = []
+    monkeypatch.setattr(su, "IS_MAC", True)
+    monkeypatch.setattr(su, "set_phone_connection",
+                        lambda st: set_to.append(st) or {"ok": True})
+    monkeypatch.setattr(fit_panel, "adb_forward_live", lambda: False)
+    monkeypatch.setattr(su, "read_phone_connection", lambda: "Connected")
+    assert su.default_phone_link() == {"ok": True} and set_to == [False]
+    set_to.clear()
+    monkeypatch.setattr(su, "read_phone_connection", lambda: "Not Connected")
+    assert su.default_phone_link() is None and set_to == []
+    monkeypatch.setattr(su, "read_phone_connection", lambda: "Connected")
+    monkeypatch.setattr(fit_panel, "adb_forward_live", lambda: True)
+    assert su.default_phone_link() is None and set_to == []
+    monkeypatch.setattr(su, "IS_MAC", False)
+    monkeypatch.setattr(fit_panel, "adb_forward_live", lambda: False)
+    assert su.default_phone_link() is None and set_to == []
+
+
+def test_a_held_machine_keeps_its_phone_link(monkeypatch):
+    from ciqkit import hold
+    from ciqkit.capture import fit_panel
+    monkeypatch.setattr(su, "IS_MAC", True)
+    monkeypatch.setattr(fit_panel, "adb_forward_live", lambda: False)
+    monkeypatch.setattr(su, "set_phone_connection", lambda st: pytest.fail("clicked"))
+    hold.set_hold(indefinite=True)
+    try:
+        with pytest.raises(hold.SimulatorHeld):
+            su.default_phone_link()
+    finally:
+        hold.clear()
+
+
+def test_a_cold_launch_sets_the_phone_link_and_survives_its_failure(monkeypatch, tmp_path):
+    from PIL import Image
+
+    from ciqkit import _compat
+    from ciqkit.capture import simctl
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "simulator").write_bytes(b"")
+    monkeypatch.setattr(su, "_sdk", str(tmp_path))
+    monkeypatch.setattr(su, "IS_MAC", False)
+    monkeypatch.setattr(su, "IS_WIN", False)
+    monkeypatch.setattr(_compat, "detached_popen", lambda *a, **k: None)
+    monkeypatch.setattr(su.time, "sleep", lambda s: None)
+    monkeypatch.setattr(su, "capture_window",
+                        lambda h, **k: (Image.new("RGB", (100, 100)), None))
+    calls = []
+    windows = iter([None, 42])
+    monkeypatch.setattr(su, "find_sim_window", lambda: next(windows))
+    monkeypatch.setattr(su, "default_phone_link", lambda: calls.append(1))
+    assert simctl.ensure_simulator() == 42 and calls == [1]
+
+    def boom():
+        raise RuntimeError("menu not built yet")
+    windows = iter([None, 42])
+    monkeypatch.setattr(su, "default_phone_link", boom)
+    assert simctl.ensure_simulator() == 42          # the launch still counts
+    monkeypatch.setattr(su, "find_sim_window", lambda: 7)
+    monkeypatch.setattr(su, "default_phone_link", lambda: calls.append(2))
+    assert simctl.ensure_simulator() == 7 and calls == [1]   # a running sim is left alone

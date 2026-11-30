@@ -179,6 +179,17 @@ Remove the directory, or point `XDG_RUNTIME_DIR` at one you own.
 Exactly that: unlock it. Shots and recordings do not need it unlocked; `nav`
 and gestures do.
 
+**"There is no data connection. Please connect an Android device to ADB" (macOS)**
+The app tried to reach its phone (`transmit`, `makeWebRequest`, `openWebPage`).
+The simulator's phone link was "Connected", but no Android phone was attached
+through adb. Nothing is wrong with the app. A simulator that ciqkit launches
+starts with Settings → Connection Type → BLE → **Not Connected**, unless an
+`adb forward tcp:7381 tcp:7381` is running. In a simulator you started yourself,
+pick that menu item once; the simulator saves it (`BleState` in its
+`simulator.ini`) and starts with it next time.
+To test against a real phone, run the `adb forward` first, then
+`ciqkit sim phone connected`.
+
 **A tap or swipe "did not change the screen" on Windows**
 Check the simulator's Settings → Touch Screen (`ciqkit doctor` warns when it is
 off), and that no always-on-top window covers the watch.

@@ -224,6 +224,15 @@ has, install from a clone (`pip install -e ".[sim]"`).
 
 ### Fixed
 
+* macOS: the simulator's "There is no data connection … adb forward tcp:7381"
+  alert kept coming back with an app that syncs to its phone. The simulator
+  starts with its saved phone link, "Connected" out of the box, and with no
+  Android phone behind adb every sync raised the alert again; it blocks taps
+  until someone clicks OK.
+  When ciqkit launches the simulator it now sets Settings > Connection Type >
+  BLE to "Not Connected" unless an `adb forward` is listening on port 7381.
+  The app then sees `phoneConnected == false`. `ciqkit sim phone connected`
+  turns the link back on.
 * `--fit` failed with "source menu did not open" once the Activity Data source
   was "Data Simulation": its synthetic heart rate let an app start its session
   at once, and the simulator greys out the source picker and Load File while

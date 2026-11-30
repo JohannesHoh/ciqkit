@@ -8,6 +8,7 @@ still take effect here and there is no import cycle.
 import os
 import shutil
 
+from .. import hold as _hold
 from . import simwindows as _sw
 
 
@@ -75,6 +76,62 @@ def set_phone_connection(state) -> dict:
     after = _su().read_phone_connection()
     return {"ok": after == want, "requested": want, "state": after,
             "changed": before != after, "previous": before}
+
+
+#: The simulator's phone data link: it reaches a real Android phone through
+#: ``adb forward tcp:7381 tcp:7381`` and nothing else.
+ADB_PORT = 7381
+
+
+def adb_forward_live() -> bool:
+    """True when something listens on 127.0.0.1:``ADB_PORT`` (an ``adb forward``).
+
+    Probed by binding, not connecting: a connect would open a stream through
+    adb to the phone's Connect IQ app just to ask whether it is there.
+    """
+    import errno
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", ADB_PORT))
+    except OSError as exc:
+        # WSAEADDRINUSE is a separate code from EADDRINUSE on some Windows builds
+        return exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", 10048))
+    finally:
+        s.close()
+    return False
+
+
+def default_phone_link():
+    """After ciqkit launches the simulator: BLE "Not Connected" unless an ADB
+    forward is live. Returns the set_phone_connection result, or None when it
+    left the link alone.
+
+    The simulator comes up with its saved BLE state, "Connected" out of the box.
+    With no Android phone behind port 7381, every phone call an app makes
+    (transmit, makeWebRequest, openWebPage) raises the "There is no data
+    connection ... adb forward tcp:7381" alert. That alert is app-modal: it
+    swallows taps and stalls the app (a FIT clock stuck at 0, 2026-11-30)
+    until someone clicks OK, and a syncing app raises it again and again.
+    "Not Connected" makes ``DeviceSettings.phoneConnected`` false instead,
+    which an app has to handle anyway (a watch away from its phone).
+
+    A live forward means someone is testing against a real phone, so the link
+    is left alone then. This never switches the link *to* "Connected".
+    """
+    if not _su().IS_MAC or adb_forward_live():
+        return None
+    _hold.check()   # it clicks a menu: not while the user holds the machine
+    if _su().read_phone_connection() != "Connected":
+        return None
+    r = _su().set_phone_connection(False)
+    if r.get("ok"):
+        _su().log.info("simulator phone link set to Not Connected (no adb forward on "
+                       "port %d, so Connected only raises the no-data-connection alert)",
+                       ADB_PORT)
+    else:
+        _su().log.warning("could not set the simulator phone link to Not Connected: %s", r)
+    return r
 
 
 

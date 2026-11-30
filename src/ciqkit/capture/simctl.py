@@ -169,10 +169,18 @@ def ensure_simulator():
                     img, _ = _su().capture_window(hwnd, refocus=False,
                                             grab_settle_s=0)
                     if img is not None and img.size[0] > 50:
-                        return hwnd
+                        break
                 except Exception:  # noqa: S110
                     pass
                 _su().time.sleep(0.2)
+            # Before any app is pushed: a syncing app on a "Connected" link with
+            # no adb behind it raises an app-modal alert on every sync.
+            try:
+                _su().default_phone_link()
+            except Exception as exc:
+                # best effort (a hold, a menu not built yet): the launch itself
+                # succeeded, and the alert dismisser still covers a job's steps
+                _su().log.warning("leaving the simulator phone link as it is: %s", exc)
             return hwnd
     if _su().IS_MAC:
         raise _su().SimulatorLaunchError(

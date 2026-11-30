@@ -1742,10 +1742,12 @@ class SimSession:
         it will never run.
         """
         _hold.check()   # before anything touches the window
-        # A relaunch resets Settings > Connection Type > BLE to "Connected". With
-        # no ADB behind it, the app's first phone call raises the "no data
-        # connection" system alert, which freezes the simulator (a FIT clock
-        # stuck at 0, 2026-11-30). Put back whatever the caller had set.
+        # A relaunch can bring Settings > Connection Type > BLE back as
+        # "Connected". With no ADB behind it, the app's first phone call raises
+        # the "no data connection" system alert, which freezes the simulator (a
+        # FIT clock stuck at 0, 2026-11-30). The relaunch itself drops the link
+        # when no adb forward is live (default_phone_link); this puts back a
+        # caller's "Not Connected" when one is.
         phone = _safe(su.read_phone_connection)
         try:
             su._restart_simulator()
