@@ -213,6 +213,10 @@ has, install from a clone (`pip install -e ".[sim]"`).
 
 ### Fixed
 
+* Device-art framing cut a two-tone watch short: on venu3s dust rose / soft
+  gold the dark pass found the black glass and bezel shading, cropped the
+  bright left bezel rim flat and lost both band ends and the buttons. A light
+  pass that finds a clearly bigger watch enclosing the dark box now wins.
 * macOS: shots were cropped off-centre (and framed shots showed the face twice)
   since the window-id grab: the window's transparent rounded corners came back
   black, the "white device-art canvas" corner check failed, and the fallback

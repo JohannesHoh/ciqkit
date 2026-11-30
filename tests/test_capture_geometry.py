@@ -642,3 +642,30 @@ def test_a_display_box_makes_fractions_land_on_the_screen(monkeypatch):
     # ... and macOS (FRACTIONS_OF_DISPLAY off) keeps its measured behaviour.
     monkeypatch.setattr(su, "FRACTIONS_OF_DISPLAY", False)
     assert su.content_point(w, 0.5, 0.85) == whole
+
+
+def mixed_device_art_window():
+    """venu3s dust rose / soft gold: a black glass inside dark bezel shading
+    whose blob is already strap-tall (the dark pass accepts it), but the rose
+    band and the bright rim of the gold bezel sit at ~190 -- invisible to it."""
+    W, H = 700, 900
+    img = Image.new("RGB", (W, H), (213, 213, 213))
+    d = ImageDraw.Draw(img)
+    d.rectangle([290, 110, 410, 790], fill=(190, 160, 160))   # rose band
+    d.ellipse([160, 260, 540, 640], fill=(200, 190, 150))     # bright bezel rim
+    d.rectangle([320, 230, 380, 670], fill=(90, 80, 70))      # dark lug shading
+    d.ellipse([185, 285, 515, 615], fill=(0, 0, 0))           # glass
+    return img
+
+
+def test_a_mixed_colorway_frames_the_whole_watch_not_its_dark_core():
+    """Regression (BA3 hero film, 2026-11-30): the dark pass alone framed the
+    glass + shading, cutting the bezel flat on the left and losing both band
+    ends. The light pass's enclosing box must win."""
+    from ciqkit.capture import framing
+    img = mixed_device_art_window()
+    a = np.asarray(img)
+    assert framing._device_art_box(a, 150) is not None   # the trap: dark pass accepts
+    x0, y0, x1, y1 = su.detect_device_art_geometry(img)
+    assert x0 <= 160 and x1 >= 540                        # the whole bezel
+    assert y0 <= 110 and y1 >= 790                        # both band ends

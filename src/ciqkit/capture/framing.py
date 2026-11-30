@@ -641,15 +641,33 @@ def detect_device_art_geometry(img):
     if corner < 180:
         return None  # no white canvas -> not device art
 
-    thresholds = [WATCH_DARK_MAX]
+    dark = _device_art_box(a, WATCH_DARK_MAX)
     light = int(corner) - CANVAS_CONTRAST
-    if light > WATCH_DARK_MAX:
-        thresholds.append(light)
-    for thr in thresholds:
-        box = _device_art_box(a, thr)
-        if box is not None:
-            return box
-    return None
+    lbox = _device_art_box(a, light) if light > WATCH_DARK_MAX else None
+    if dark is None:
+        return lbox
+    # A MIXED colorway passes the dark test with only part of the watch:
+    # venu3s dust-rose/gold has a black glass and dark bezel shading, enough
+    # for a strap-tall blob, but its rose band and the bright rim of its gold
+    # bezel sit at ~190. The dark box then cut the left bezel flat and lost
+    # the band ends and the buttons (BA3 hero film, 2026-11-30). When the light
+    # pass sees a clearly bigger watch that ENCLOSES the dark one, it is the
+    # whole watch. The slack keeps a dark colorway on the dark box: its faint
+    # drop shadow can widen the light box by a few px, never by 5 %.
+    if lbox is not None and _encloses_clearly(lbox, dark):
+        return lbox
+    return dark
+
+
+def _encloses_clearly(outer, inner, grow=0.05, slack=4):
+    """True when box `outer` contains `inner` (within `slack` px) and is more
+    than `grow` larger than it in width or height."""
+    ox0, oy0, ox1, oy1 = outer
+    ix0, iy0, ix1, iy1 = inner
+    if ox0 > ix0 + slack or oy0 > iy0 + slack or ox1 < ix1 - slack or oy1 < iy1 - slack:
+        return False
+    iw, ih = ix1 - ix0, iy1 - iy0
+    return (ox1 - ox0) > iw * (1 + grow) or (oy1 - oy0) > ih * (1 + grow)
 
 
 def _watch_row_span(watch):
