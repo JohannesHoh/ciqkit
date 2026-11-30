@@ -70,6 +70,22 @@ change the screen needs `"confirm": false`. A failure names `step N of M`.
 Animations or a ticking clock read as "changed": give such steps an `anchor`.
 On Windows a locked session drops input; gestures then fail outright.
 
+## When the user holds the simulator
+
+The developer can say "hands off, I'm using the computer" (`ciqkit hold`).
+Then the broker runs nothing and keeps your queued job. The MCP tools return
+at once with `{ok: false, code: "held", job_id, still_queued: true, until, hold}`.
+
+* Do not retry, and do not resubmit the job: it is still queued.
+* Do not try `ciqkit resume`. Only the developer lifts a hold.
+* Do other work. If `until` is set, call `ciqsim_wait {job_id}` after that
+  time. If the hold is open-ended (`until` null), tell the developer what is
+  waiting and stop.
+* `code: "user_stopped"` means the developer stopped the simulator and dropped
+  the queue. Report what did not run and stop; do not resubmit.
+* CLI: a held or stopped job exits **75** (EX_TEMPFAIL) with a stderr line
+  explaining why. Treat 75 as "not now", not as a failed test.
+
 ## Don'ts
 
 * Never commit a framed screenshot (`--framed`): it contains Garmin's device

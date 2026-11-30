@@ -18,6 +18,17 @@ has, install from a clone (`pip install -e ".[sim]"`).
 
 ### Added
 
+* The user hold: `ciqkit hold 10m | --until HH:MM | --indefinite | --extend 15m |
+  --stop`, `ciqkit hold status`, `ciqkit resume`. The broker stops at the next chunk
+  boundary and keeps the queue; Stop cancels jobs with `user_stopped` and closes the
+  simulator. Callers get `held` (exit 75 on the CLI, `--on-hold auto|wait|fail`,
+  env `CIQKIT_ON_HOLD`), `ciqsim_wait` for MCP, and `ciqkit lease sim` exits 75 at once
+  while held. Agents get no tool to lift a hold. See `docs/sim.md`.
+* `ciqkit sim peek --out PATH`: a passive look at the watch screen for a viewer
+  (no focus, pointer move or input; answered during a user hold; never starts a
+  broker or a simulator), served from a 1.5 s frame cache and never interrupting a
+  running chunk. Job briefs in `status` gain `created`, `started` and `running_s`,
+  the reply gains `broker_uptime_s`, and `ciqkit sim status --json` prints it raw.
 * A Claude Code plugin (`plugin/`, listed by `.claude-plugin/marketplace.json`):
   the `ciqsim` MCP server plus a `ciqkit` skill that teaches an agent the
   test–shoot–look–layout loop and how to read verdicts and exit codes.

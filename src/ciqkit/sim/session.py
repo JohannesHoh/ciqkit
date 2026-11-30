@@ -25,6 +25,7 @@ import time
 
 from .. import _compat
 from .. import build as _build
+from .. import hold as _hold
 from .._compat import hidden_console_kwargs
 from ..capture import screenshot_utils as su
 from ..capture import verify as _verify
@@ -161,6 +162,11 @@ class SimSession:
         # has read into it. Reset by every push.
         self._console_path = os.path.join(self.out_dir, "console.log")
         self._console_pos = 0
+        # (raw window image, epoch) of the last capture this session made in its
+        # own work. The broker's PEEK shows it while a chunk is running, instead
+        # of putting a second grab beside the chunk. One tuple assignment, so a
+        # reader on another thread never sees half of it.
+        self.last_frame = None
 
     # ── launch ────────────────────────────────────────────────────────────────
     def ensure(self, project: str = ".") -> dict:
@@ -203,7 +209,21 @@ class SimSession:
                                             refocus=refocus)
         except su.OccludedError as exc:
             raise SimError(str(exc)) from exc
+        self.last_frame = (img, time.time())
         return img
+
+    def peek(self):
+        """A passive look for a viewer: ``(display image, "")`` or ``(None,
+        reason)``. Never focuses, clicks or launches (su.peek_window), so it may
+        run during a user hold. Cropped like a native shot."""
+        img, reason = su.peek_window()
+        if img is None:
+            return None, reason
+        return self.peek_crop(img), ""
+
+    def peek_crop(self, img):
+        """``img`` (a raw window grab) cropped to the display; pure CV."""
+        return self._crop_face(img) or img
 
     # ── build (minimal; caller may pre-build instead) ──────────────────────────
     def build(self, app_dir: str, device: str = DEFAULT_DEVICE,
@@ -287,6 +307,8 @@ class SimSession:
                 if not self._is_blank(img) and not self._is_loading_screen(img):
                     return {"ok": True, "warm": True, "app": app,
                             "verified": "warm"}
+            except _hold.SimulatorHeld:
+                raise   # the user has the simulator: not "not warm", do not push
             except Exception:
                 pass
         su.init(self.sdk, project or os.path.dirname(os.path.dirname(prg)))
@@ -345,6 +367,10 @@ class SimSession:
                         "storage": (self._storage_run.entry or {}).get("storage_name")
                         if self._storage_run else None}
             if attempt < max_attempts:
+                # A hold that began mid-load makes every verify poll fail, which
+                # looks exactly like a wedged simulator. Killing it then would
+                # pull it out from under the person who just took it.
+                _hold.check()
                 # Escalate: a wedged sim won't recover from another monkeydo alone.
                 self.restart()
                 before_sig = self._safe_sig()
@@ -399,9 +425,12 @@ class SimSession:
         """Load the .prg via monkeydo (own the orphan-cleanup + modal-dismiss that
         push_to_sim does, without its strict wait_for_app_pixels wait)."""
         _check_prg(prg)
+        _hold.check()       # a push replaces the app the user may be looking at
         try:
             su._kill_orphan_monkeydo()
             su.dismiss_modal_dialogs(verbose=False)
+        except _hold.SimulatorHeld:
+            raise
         except Exception:
             pass
         # monkeydo's output is discarded, so its "Unable to connect to
@@ -513,6 +542,8 @@ class SimSession:
         while time.time() < deadline:
             try:
                 su.dismiss_modal_dialogs(verbose=False)
+            except _hold.SimulatorHeld:
+                raise       # a hold that begins mid-load ends the verify at once
             except Exception:
                 pass
             if token_before is not None and not push_seen:
@@ -562,6 +593,10 @@ class SimSession:
         try:
             self._rebind()
             return self._capture(grab_settle_s=grab_settle_s)
+        except _hold.SimulatorHeld:
+            # Not a failed grab: every caller treats None as "try again", and a
+            # load that keeps retrying through a hold ends in restart().
+            raise
         except Exception:
             return None
 
@@ -1698,6 +1733,7 @@ class SimSession:
         would kill that thread outright and leave a daemon that accepts jobs
         it will never run.
         """
+        _hold.check()   # before anything touches the window
         try:
             su._restart_simulator()
         except su.SimulatorLaunchError as exc:
@@ -1709,6 +1745,27 @@ class SimSession:
         self.current = None
         self._rebind()
         return {"ok": True}
+
+    def quit(self) -> dict:
+        """Close the simulator and leave it closed (the user hold's Stop mode).
+
+        Killed the way ``restart`` kills it, minus the relaunch. ``current`` is
+        cleared whatever happens: an app we may or may not have killed is not
+        one any job can trust as its own, and a None here makes every later
+        screen chunk rewind to its LOAD. Every failure leaves as a SimError,
+        for the same scheduler-thread reason as ``restart``.
+        """
+        from ..capture import simctl     # not re-exported by screenshot_utils
+        try:
+            was_running = simctl._quit_simulator()
+        except Exception as exc:
+            self.current = None
+            raise SimError(f"closing the simulator failed: {exc}") from exc
+        except SystemExit as exc:
+            self.current = None
+            raise SimError("closing the simulator failed") from exc
+        self.current = None
+        return {"ok": True, "was_running": was_running}
 
 
 def _safe(fn, *a):

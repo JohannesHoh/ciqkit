@@ -433,6 +433,72 @@ you already fixed it by hand, or a checkout restored it, undoing our patch would
 throw your version away. Those files are left alone and reported, with the path
 to the original bytes, by `ciqkit sim restore` and `ciqkit doctor`.
 
+## The user hold
+
+The person can take the simulator back: "hands off, I'm using the computer".
+
+```
+ciqkit hold 10m [--reason R]     # pause for 10 minutes
+ciqkit hold --until 14:30        # pause until a time today
+ciqkit hold --indefinite         # pause until resume
+ciqkit hold --extend 15m         # push a timed hold later
+ciqkit hold --stop               # stop: drop every job, close the simulator
+ciqkit hold status               # what is held, until when, by whom
+ciqkit resume                    # lift a hold (only the person does this)
+```
+
+* **Pause** (timed or indefinite): the broker applies it at the next chunk
+  boundary, the same point where it preempts. The queue is kept. On resume,
+  jobs reload their app, because the simulator was left in an unknown state.
+* **Stop**: every live job is cancelled with code `user_stopped`, the simulator
+  is closed, and new jobs are refused until `ciqkit resume`.
+* The hold is honoured everywhere the simulator is touched: the broker, the
+  machine-wide `sim` lease, and the gesture and capture layer. `ciqkit doctor`
+  shows an active hold.
+
+### What callers see
+
+| Caller | During a hold |
+|---|---|
+| CLI job commands (`ciqkit sim shot`, `test`, …) | `--on-hold auto\|wait\|fail`, env `CIQKIT_ON_HOLD`, default `auto`. `auto` waits through a timed hold and returns at once on an indefinite hold or Stop. A stderr line explains the wait. When it gives up (exit 75, or Ctrl+C) it cancels the job it submitted and says so, so nothing runs unattended after the resume and a retry does not duplicate it; `ciqkit sim wait <id>` never cancels. |
+| Library `Client.submit_wait(job, on_hold=..., on_held=callback)` | Returns the `held` reply and never raises. It re-waits the same job id and never resubmits. **The job stays queued after a held return** (it runs after the resume): the caller must either `client.cancel(job_id)` it or keep waiting with `client.wait_policy(job_id, ...)`. |
+| `ciqkit lease sim` | Exits 75 at once while held. `--wait-held` waits instead. |
+| `leases.lease("sim")` | Raises `leases.LeaseHeld`, a subclass of `LeaseTimeout`, so existing `except LeaseTimeout` handlers still catch it. |
+| MCP `ciqsim_*` | Returns at once: `{ok: false, code: "held", job_id, still_queued: true, hold, note}`. Call `ciqsim_wait {job_id, max_s?}` later. |
+
+Exit codes for CLI job commands: 0 ok, 1 failed, 2 usage, 3 anchor contradicted,
+**75** held or stopped by the user. A held or stopped result is never a failure
+and is never retried as a new job.
+
+The MCP server has no hold or resume tool, on purpose. An agent must never lift
+a user's hold.
+
+## Peek: looking without touching
+
+`ciqkit sim peek --out PATH [--device ID]` writes the current watch screen as a
+PNG (cropped like a native shot) for a viewer, such as a phone that refreshes
+every few seconds while the person works at the desktop. A peek never focuses,
+raises or un-minimises the simulator, never moves the pointer, never sends input
+and never launches anything, so it is answered during a user hold too. stdout is
+the reply without the image bytes:
+`{ok, captured_at, age_s, stale, source, running_job, hold, path}`.
+
+* With a broker running, it answers PEEK (`{op: "peek"}`, reply carries
+  `png_b64`). A frame younger than 1.5 s is served from its cache; otherwise the
+  scheduler thread makes one passive grab at the next boundary, shared by every
+  peek waiting (`source: "live"`). While a chunk runs nothing is grabbed: the
+  answer is the session's own latest frame (`"job"`) or the cache (`"cache"`),
+  with `stale: true` and its age. `running_job` is `{id, label, app, started}`.
+  Peeks do not count as activity, so they never keep an idle broker up.
+* With no broker it does not start one: it grabs in-process (`source: "direct"`;
+  `--device` picks the display crop, default `venu3`).
+* No visible simulator window (not running, minimised, another Space):
+  `{ok: false, code: "no_simulator", reason}`. Exit 0 when a PNG was written, 1
+  otherwise.
+
+`ciqkit sim status --json` prints the status reply as JSON; each job carries
+`created`, `started` (epoch s) and `running_s`, and the reply `broker_uptime_s`.
+
 ## Using it as a library
 
 ```python
@@ -457,7 +523,8 @@ The daemon auto-spawns on first connect.
 ```
 
 Tools: `ciqsim_status`, `ciqsim_shot`, `ciqsim_record`, `ciqsim_nav`,
-`ciqsim_test`, `ciqsim_doctor`, `ciqsim_bump`, `ciqsim_cancel`. They take the
+`ciqsim_test`, `ciqsim_doctor`, `ciqsim_bump`, `ciqsim_cancel`, `ciqsim_wait`
+(`{job_id, max_s?}`: waits for a job queued during a user hold). They take the
 same arguments as the CLI, including `project`, `out_dir` and `force`; `device`
 defaults to the first manifest product installed in the SDK, like the CLI.
 

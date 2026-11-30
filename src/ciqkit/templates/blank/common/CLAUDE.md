@@ -21,6 +21,12 @@ ciqkit sim shots --all --native --out-dir shots   # every [[screens]] in ciqkit.
 ciqkit layout --round shots           # --rect for rectangular devices
 ```
 
+If a job exits 75 or a result says `code: "held"`, the developer has paused the
+simulator: do not retry or loop. If it gave an `until` time, do other work and
+run the command once more after it; if the hold is open-ended, tell the developer
+what is waiting and stop. On `user_stopped`, report what did not
+run and stop. Never run `ciqkit resume` yourself.
+
 ## Code map
 
 * `source/{{ID}}App.mc` -- application entry (`getInitialView`).

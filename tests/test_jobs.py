@@ -70,7 +70,7 @@ def test_shot_settle_is_the_shared_default(project):
 def _cli_chunks(monkeypatch, argv):
     captured = {}
 
-    def fake(self, job, timeout_s=0):
+    def fake(self, job, timeout_s=0, **kw):
         captured["job"] = job
         return {"ok": True, "job": {"id": "x", "results": []}}
 
@@ -82,11 +82,15 @@ def _cli_chunks(monkeypatch, argv):
 def _mcp_chunks(monkeypatch, args):
     captured = {}
 
-    def fake(self, job, timeout_s=0):
+    def fake(self, job, timeout_s=0, **kw):
         captured["job"] = job
         return {"ok": True, "job": {"id": "x", "results": []}}
 
-    monkeypatch.setattr(mcp_server.Client, "submit_wait", fake)
+    monkeypatch.setattr(mcp_server.Client, "submit",
+                        lambda self, job: captured.setdefault("job", job) and "x")
+    monkeypatch.setattr(mcp_server.Client, "wait",
+                        lambda self, jid, timeout_s=600.0, **kw:
+                        {"ok": True, "job": {"id": "x", "results": []}})
     mcp_server._call_tool("ciqsim_shot", args)
     return captured["job"].to_dict()["chunks"]
 
@@ -125,7 +129,7 @@ def test_submit_wait_derives_its_timeout_from_the_job(project, monkeypatch):
     seen = {}
     monkeypatch.setattr(sim_client.Client, "submit", lambda self, job: "j1")
     monkeypatch.setattr(sim_client.Client, "wait",
-                        lambda self, jid, timeout_s: seen.setdefault("t", timeout_s) and {})
+                        lambda self, jid, timeout_s, **kw: seen.setdefault("t", timeout_s) and {})
     job = jobs.make_job(app="a", device="venu3", chunks=jobs.test_chunks(
         project=str(project), device="venu3"))
     c = sim_client.Client(autospawn=False)
@@ -140,16 +144,23 @@ def test_both_front_ends_leave_the_wait_to_the_job_budget(project, monkeypatch):
     monkeypatch.setattr("ciqkit.build.resolve_device", lambda proj, d: d or "venu3")
     timeouts = []
 
-    def fake(self, job, timeout_s=None):
+    def fake(self, job, timeout_s=None, **kw):
         timeouts.append(timeout_s)
         return {"ok": True, "job": {"id": "x", "results": []}}
 
     monkeypatch.setattr(sim_client.Client, "submit_wait", fake)
-    monkeypatch.setattr(mcp_server.Client, "submit_wait", fake)
+    mcp_timeouts = []
+    monkeypatch.setattr(mcp_server.Client, "submit", lambda self, job: "x")
+    monkeypatch.setattr(mcp_server.Client, "wait",
+                        lambda self, jid, timeout_s=600.0, **kw:
+                        mcp_timeouts.append(timeout_s)
+                        or {"ok": True, "job": {"id": "x", "results": []}})
     sim_client.main(["shot", "home", "--project", str(project), "--device", "venu3"])
     mcp_server._call_tool("ciqsim_shot", {"project": str(project), "name": "home",
                                           "device": "venu3"})
-    assert timeouts == [None, None]
+    # The CLI leaves the budget to Client.submit_wait; the MCP server, which
+    # submits and waits in two steps, passes the same derived budget itself.
+    assert timeouts == [None] and len(mcp_timeouts) == 1 and mcp_timeouts[0] > 0
 
 
 def test_an_mcp_wait_timeout_says_the_job_is_still_running():
@@ -353,9 +364,9 @@ def test_cli_exit_codes_per_command(case, project, monkeypatch, capsys):
     monkeypatch.setattr("ciqkit.build.resolve_device", lambda proj, d: d or "venu3")
     r = VERDICT_CASES[case]
     monkeypatch.setattr(sim_client.Client, "submit_wait",
-                        lambda self, job, timeout_s=None: r)
+                        lambda self, job, timeout_s=None, **kw: r)
     monkeypatch.setattr(sim_client.Client, "wait",
-                        lambda self, jid, timeout_s=600.0: r)
+                        lambda self, jid, timeout_s=600.0, **kw: r)
     p = ["--project", str(project), "--device", "venu3", "--prg", "a.prg"]
     argv = {"shot": ["shot", "home", *p], "shot-on": ["shot-on", "--marker", "T=n", *p],
             "wait": ["wait", "j1"], "record": ["record", "r", *p],
@@ -375,8 +386,9 @@ def test_cli_exit_codes_per_command(case, project, monkeypatch, capsys):
 @pytest.mark.parametrize("case", sorted(VERDICT_CASES))
 def test_mcp_summaries_per_tool(case, project, monkeypatch):
     r = VERDICT_CASES[case]
-    monkeypatch.setattr(mcp_server.Client, "submit_wait",
-                        lambda self, job, timeout_s=None: r)
+    monkeypatch.setattr(mcp_server.Client, "submit", lambda self, job: "j1")
+    monkeypatch.setattr(mcp_server.Client, "wait",
+                        lambda self, jid, timeout_s=600.0, **kw: r)
     _, job_want, nav_want, _ = VERDICT_TABLE[case]
     base = {"project": str(project), "device": "venu3", "prg": "a.prg"}
     for tool, extra in (("ciqsim_shot", {"name": "h"}), ("ciqsim_record", {"name": "r"}),

@@ -58,6 +58,7 @@ from PIL import Image
 # a platform API. Callers keep using `screenshot_utils` as the single entry
 # point -- these names are part of its public surface and are re-exported, not
 # relocated.
+from .. import hold as _hold
 from . import simwindows as _sw
 from .geometry import (              # noqa: F401  -- re-exported API
     DARK_THRESH, MIN_DISPLAY_WIDTH,
@@ -665,7 +666,7 @@ if IS_WIN:
             user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_FLAGS)
         log.debug("raised the simulator with a click at (%d, %d)", x, y)
 
-    def _win_capture(win):
+    def _win_capture(win, screen_fallback: bool = True):
         """PrintWindow the frame, then crop it to the device panel.
 
         PrintWindow (PW_RENDERFULLCONTENT) reads the window's own drawing, so
@@ -703,6 +704,11 @@ if IS_WIN:
             user32.ReleaseDC(hwnd, hdc_win)
         full = Image.frombuffer("RGBA", (pw, ph), buf, "raw", "BGRA", 0, 1).convert("RGB")
         lw, lh = max(1, round(pw * s)), max(1, round(ph * s))
+        if not ok and not screen_fallback:
+            # A peek must never show what covers the window: the frame goes to
+            # a phone, and the covering window may be anything the person has
+            # open (a password manager, a mail). No frame beats that frame.
+            return None
         if not ok:
             # Fall back to the pixels on screen: correct only if unobscured,
             # which focus_window has just tried to make true.
@@ -824,6 +830,9 @@ def close_aux_windows() -> list:
     so indices stay valid. Returns the closed windows' names (also noted via
     :func:`note_dismissed`). A no-op off macOS, and with CIQKIT_KEEP_AUX=1.
     """
+    # Before the platform/env no-ops, so a held simulator is refused the same way
+    # on every path: closing the user's open simulator windows is driving it.
+    _hold.check()
     if not IS_MAC or os.environ.get("CIQKIT_KEEP_AUX"):
         return []
     aux = _sw.classify(_mac_sim_windows()).aux
@@ -949,6 +958,9 @@ def _plan_alert_clicks(scan_text: str) -> list:
 
 def _dismiss_system_alerts() -> int:
     """Click the safe button of each alert :func:`_plan_alert_clicks` picks."""
+    # An "Allow" click answers a prompt in someone else's app: never while the
+    # user holds the machine and may be reading it.
+    _hold.check()
     try:
         r = subprocess.run(["osascript", "-e", _SCAN_ALERTS_SCRIPT],
                            capture_output=True, text=True, timeout=4)
@@ -1029,6 +1041,7 @@ def find_canvas(main_hwnd):
 
 def restore_window(hwnd) -> None:
     """Cross-platform SW_RESTORE: un-minimise and bring the window into view."""
+    _hold.check()
     if IS_WIN:
         # Only when minimised: SW_RESTORE on a MAXIMISED window un-maximises
         # it, resizing it under the geometry the last capture measured.
@@ -1052,7 +1065,11 @@ def dismiss_modal_dialogs(verbose=False):
     Windows: posts WM_CLOSE to #32770 dialogs with error/warning titles.
     macOS:   clicks "OK" on ConnectIQ simulator error dialogs (e.g. ADB/data
              connection prompt) so automated flows are not blocked.
+
+    Raises SimulatorHeld first thing while the user holds the simulator: it
+    clicks buttons in System Events and closes the simulator's own windows.
     """
+    _hold.check()
     if IS_MAC:
         script = (
             'tell application "System Events"\n'
@@ -1173,7 +1190,11 @@ def focus_window(hwnd) -> None:
     Windows: foreground + keyboard focus on the device panel (see _win_focus).
     macOS:   uses osascript to set frontmost process and raise the DEVICE window
              above any auxiliary window (a web view must never be the capture).
+
+    Raises SimulatorHeld while the user holds the simulator: a sweep that
+    started before the hold stops at its next raise instead of stealing focus.
     """
+    _hold.check()
     if IS_WIN:
         if not isinstance(hwnd, _WinWindow):
             hwnd = find_sim_window() or hwnd
@@ -1235,7 +1256,10 @@ def _pointer_park_point(win, screen, pointer):
 def _park_pointer(win):
     """macOS: move the pointer out of the window before a grab, so a mouse
     resting on the watch (left there by the last tap) is not in the frame.
-    Best effort -- any failure leaves the pointer where it is."""
+    Best effort -- any failure leaves the pointer where it is, except a hold:
+    the pointer is the user's while they hold the simulator, and a clip's
+    in-flight grabs (refocus=False) would otherwise keep warping it."""
+    _hold.check()
     try:
         import Quartz
         loc = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
@@ -1450,6 +1474,7 @@ def capture_window(hwnd, *, grab_settle_s: float | None = None,
             if hwnd is None:
                 return Image.new("RGB", (1, 1), (0, 0, 0)), 1.0
         if refocus and user32.IsIconic(hwnd.hwnd):
+            _hold.check()       # un-minimising the window is driving it
             user32.ShowWindow(hwnd.hwnd, 9)   # SW_RESTORE
             time.sleep(0.3)
         return _win_capture(hwnd), 1.0
@@ -1519,30 +1544,14 @@ def capture_window(hwnd, *, grab_settle_s: float | None = None,
             except OSError:
                 pass
 
-        # Trim OS chrome / simulator title bar
-        arr     = np.array(img).astype(np.float32)
-        gray    = np.mean(arr[:, :, :3], axis=2)
-        col_max = np.max(gray, axis=0)
-        row_max = np.max(gray, axis=1)
-        content_cols = np.where(col_max > 5)[0]
-        content_rows = np.where(row_max > 5)[0]
-
         # screencapture -R uses logical pixels but outputs native (Retina) resolution.
         # Compute the physical-to-logical scale so pm_click/pm_swipe can convert
         # physical pixel coords back to logical coords for pyautogui.
         retina_scale = img.width / hwnd.width if hwnd.width > 0 else 1.0
         hwnd.retina_scale = retina_scale
 
-        if len(content_cols) > 0 and len(content_rows) > 0:
-            cl, cr = int(content_cols[0]), int(content_cols[-1]) + 1
-            ct, cb = int(content_rows[0]), int(content_rows[-1]) + 1
-            content_img = img.crop((cl, ct, cr, cb))
-            hwnd.content_left = cl
-            hwnd.content_top  = ct
-        else:
-            content_img = img
-            hwnd.content_left = 0
-            hwnd.content_top  = 0
+        # Trim OS chrome / simulator title bar
+        content_img, hwnd.content_left, hwnd.content_top = _trim_dark_chrome(img)
         hwnd.content_w = content_img.width
         hwnd.content_h = content_img.height
         # This geometry describes THIS capture of the window at its current
@@ -1554,6 +1563,85 @@ def capture_window(hwnd, *, grab_settle_s: float | None = None,
         return content_img, 1.0
 
     return Image.new("RGB", (1, 1), (0, 0, 0)), 1.0
+
+
+def _trim_dark_chrome(img):
+    """(content image, left, top): ``img`` cropped to its non-black part, which
+    takes the dark macOS title/status bars off a window grab."""
+    gray = np.mean(np.array(img).astype(np.float32)[:, :, :3], axis=2)
+    content_cols = np.where(np.max(gray, axis=0) > 5)[0]
+    content_rows = np.where(np.max(gray, axis=1) > 5)[0]
+    if len(content_cols) == 0 or len(content_rows) == 0:
+        return img, 0, 0
+    cl, cr = int(content_cols[0]), int(content_cols[-1]) + 1
+    ct, cb = int(content_rows[0]), int(content_rows[-1]) + 1
+    return img.crop((cl, ct, cr, cb)), cl, ct
+
+
+def peek_window(hwnd=None):
+    """A passive look at the simulator window: ``(PIL Image, "")`` or
+    ``(None, reason)``. The image is the same uncropped window content that
+    :func:`capture_window` returns; cropping to the display is the caller's.
+
+    For a viewer (a phone showing the watch screen) while the person may be
+    working at the desktop, so unlike capture_window it never focuses, raises,
+    restores or un-minimises the window, never parks the pointer, never sends
+    input and never launches the simulator. A window that is absent,
+    minimised or not on screen is ``None`` with the reason -- never restored.
+
+    No ``hold.check()`` here, on purpose: the user hold is "hands off the
+    simulator", and reading a window's own drawing does not touch it -- a
+    viewer looking at the screen during a hold is exactly the use case.
+
+    macOS: Quartz ``CGWindowListCreateImage`` of the simulator's window id,
+    which reads that window's own drawing even when other windows cover it.
+    There is deliberately no fallback to an on-screen region grab: that would
+    show whatever covers the window. Windows: PrintWindow (:func:`_win_capture`),
+    which needs no focus either, again with no on-screen fallback. Raises ScreenRecordingDenied on macOS when
+    this process may not read other windows.
+    """
+    if IS_WIN:
+        if not isinstance(hwnd, _WinWindow):
+            hwnd = find_sim_window()
+        if hwnd is None:
+            return None, "the simulator is not running"
+        if user32.IsIconic(hwnd.hwnd):
+            return None, "the simulator window is minimised"
+        img = _win_capture(hwnd, screen_fallback=False)
+        if img is None:
+            return None, "the simulator window could not be read (PrintWindow failed)"
+        if img.width <= 1 or img.height <= 1:
+            return None, "the simulator window has no size"
+        return img, ""
+    if IS_MAC:
+        if hwnd is None:
+            hwnd = find_sim_window()    # System Events listing: read-only
+        if hwnd is None:
+            return None, "the simulator is not running"
+        _require_screen_recording()
+        x, y, w, h = (int(v) for v in (hwnd.left, hwnd.top, hwnd.width, hwnd.height))
+        # On-screen windows only: a minimised window or one on another Space
+        # is not in that list, and is reported rather than brought back.
+        wid, _occluders = _mac_sim_window_id((x, y, w, h))
+        if wid is None:
+            return None, "the simulator window is not on screen (minimised or on another Space)"
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+            tmp_path = tmp.name
+        try:
+            if not _quartz_window_png(wid, x, y, w, h, tmp_path):
+                return None, "the simulator window could not be read"
+            with Image.open(tmp_path) as captured:
+                img = _flatten_window_alpha(captured)
+        finally:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        # Not recorded as capture geometry (_remember_geometry): a peek must
+        # not change what the next gesture is aimed by.
+        content, _l, _t = _trim_dark_chrome(img)
+        return content, ""
+    return None, "peeking is supported on macOS and Windows only"
 
 
 # ---------------------------------------------------------------------------
@@ -1700,7 +1788,10 @@ def _prepare_input(canvas) -> None:
     Windows only: real input lands only where the window is visible, and the
     simulator happily restores itself partly below the taskbar. Must run
     BEFORE the target is computed, since it may move the window.
+
+    Also the first stop of every pm_* gesture, so a user hold ends it here.
     """
+    _hold.check()
     if IS_WIN and isinstance(canvas, _WinWindow):
         _win_bring_into_view(canvas)
 
@@ -1870,6 +1961,7 @@ def phys_key(hwnd, key, delay=1.5, modifiers=None):
                     "delete", or any printable char.
     `modifiers`  — list of "command","shift","option","control".
     """
+    _hold.check()
     if IS_MAC:
         keycode_map = {
             "up": 126, "down": 125, "left": 123, "right": 124,

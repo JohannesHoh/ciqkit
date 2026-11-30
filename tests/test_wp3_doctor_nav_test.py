@@ -162,9 +162,17 @@ class FakeClient:
     def __init__(self, *a, **k):
         pass
 
-    def submit_wait(self, job, timeout_s=0):
+    def submit_wait(self, job, timeout_s=0, **kw):
         FakeClient.jobs.append(job)
         return FakeClient.result
+
+    # The MCP server submits and waits in two steps; replay the one-step fake.
+    def submit(self, job):
+        self._pending = job
+        return "x"
+
+    def wait(self, jid, timeout_s=0, **kw):
+        return self.submit_wait(self._pending)
 
 
 @pytest.fixture
@@ -243,7 +251,7 @@ def test_cli_test_without_prg_submits_app_dir(env, proj, monkeypatch, capsys):
         def __init__(self, *a, **k):
             pass
 
-        def submit_wait(self, job, timeout_s=0):
+        def submit_wait(self, job, timeout_s=0, **kw):
             jobs.append(job)
             return {"ok": True, "job": {"id": "j"}}
 

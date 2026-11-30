@@ -19,6 +19,8 @@ commands:
   icon         launcher-icon checks and BETA-ribbon compositing
   storage      journal / reset / replay the simulator's per-app storage
   lease        run a command while holding a machine-wide resource lease
+  hold         tell ciqkit you are using the computer: pause or stop the simulator
+  resume       lift a hold
   new          create a new Connect IQ project from a template
   init         wire an existing project up for ciqkit (dry run unless --write)
   keygen       create the developer key used by the built-in build
@@ -39,6 +41,8 @@ _COMMANDS = {
     "icon": ("ciqkit.qa.icons", "checks"),
     "storage": ("ciqkit.sim.storage_cli", None),
     "lease": ("ciqkit.lease_cli", None),
+    "hold": ("ciqkit.hold_cli", None),
+    "resume": ("ciqkit.hold_cli", None),
     "keygen": ("ciqkit.keygen_cli", None),
     "new": ("ciqkit.new_cli", None),
     "init": ("ciqkit.init_cli", None),
@@ -125,6 +129,8 @@ def main(argv=None) -> int:
     if cmd == "doctor":
         return _doctor(rest)
     module, extra = _COMMANDS[cmd]
+    if cmd == "resume":
+        return _load(module, cmd, extra)(["resume", *rest])
     return _load(module, cmd, extra)(rest)
 
 

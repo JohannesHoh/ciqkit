@@ -196,7 +196,7 @@ class FakeClient:
     def __init__(self, *a, **k):
         pass
 
-    def submit_wait(self, job, timeout_s=0):
+    def submit_wait(self, job, timeout_s=0, **kw):
         FakeClient.jobs.append(job)
         name = job.label.split(" ", 1)[1]
         if name == "bad":
@@ -204,6 +204,14 @@ class FakeClient:
         return {"ok": True, "job": {"id": "j" + name, "results": [
             {"kind": ChunkKind.SHOT, "result": {"ok": True, "path": f"/o/{name}.png",
                                                 "anchor": None}}]}}
+
+    # The MCP server submits and waits in two steps; replay the one-step fake.
+    def submit(self, job):
+        self._pending = job
+        return "x"
+
+    def wait(self, jid, timeout_s=0, **kw):
+        return self.submit_wait(self._pending)
 
 
 @pytest.fixture

@@ -142,7 +142,7 @@ def _submitted(monkeypatch, argv):
     from ciqkit.sim import client as sim_client
     captured = {}
 
-    def fake_submit_wait(self, job, timeout_s=0):
+    def fake_submit_wait(self, job, timeout_s=0, **kw):
         captured["job"] = job
         return {"ok": True, "job": {"id": "x", "results": []}}
 
@@ -331,7 +331,7 @@ def test_a_submitting_command_still_autospawns(project, monkeypatch):
     ssh-agent style."""
     seen = {}
 
-    def fake_submit_wait(self, job, timeout_s=0):
+    def fake_submit_wait(self, job, timeout_s=0, **kw):
         seen["autospawn"] = self.autospawn
         return {"ok": True, "job": {"id": "x", "results": []}}
 
@@ -346,7 +346,7 @@ def test_a_wait_timeout_says_the_job_is_still_running(project, monkeypatch, caps
     """The default wait is shorter than a queued build can take. Without this
     the printed job id is a dead end and the user assumes the job died."""
     monkeypatch.setattr(client.Client, "submit_wait",
-                        lambda self, job, timeout_s=0: {
+                        lambda self, job, timeout_s=0, **kw: {
                             "ok": False, "error": "wait timeout",
                             "job": {"id": "j7", "state": "running", "results": []}})
     assert client.main(["shot", "home", "--project", str(project),
@@ -360,7 +360,7 @@ def test_a_wait_timeout_says_the_job_is_still_running(project, monkeypatch, caps
 def test_wait_reattaches_to_a_running_job(monkeypatch, capsys):
     calls = {}
 
-    def fake_wait(self, job_id, timeout_s=600.0):
+    def fake_wait(self, job_id, timeout_s=600.0, **kw):
         calls["args"] = (job_id, timeout_s, self.autospawn)
         return {"ok": True, "job": {"id": job_id, "results": [
             {"kind": "shot", "result": {"anchor": True}}]}}
@@ -375,7 +375,7 @@ def test_wait_keeps_the_anchor_contract(monkeypatch):
     """Re-attaching must report a contradicted anchor the same way the original
     command would have -- exit 3, not a cheerful 0."""
     monkeypatch.setattr(client.Client, "wait",
-                        lambda self, job_id, timeout_s=600.0: {
+                        lambda self, job_id, timeout_s=600.0, **kw: {
                             "ok": True, "job": {"id": job_id, "results": [
                                 {"kind": "shot", "result": {"anchor": False}}]}})
     assert client.main(["wait", "j7"]) == 3
@@ -460,7 +460,7 @@ def test_wait_that_times_out_again_still_says_the_job_is_running(monkeypatch,
     """`wait` is the re-attachment command; if its own timeout were a dead end
     the user would be back where they started."""
     monkeypatch.setattr(client.Client, "wait",
-                        lambda self, job_id, timeout_s=600.0: {
+                        lambda self, job_id, timeout_s=600.0, **kw: {
                             "ok": False, "error": "wait timeout",
                             "job": {"id": job_id, "state": "running",
                                     "results": []}})
@@ -477,7 +477,7 @@ def _nav_result(reach):
 
 def test_nav_reports_reaching_the_screen(project, monkeypatch):
     monkeypatch.setattr(client.Client, "submit_wait",
-                        lambda self, job, timeout_s=0: _nav_result(
+                        lambda self, job, timeout_s=0, **kw: _nav_result(
                             {"ok": True, "screen": "settings", "anchor": True,
                              "steps": []}))
     assert client.main(["nav", "--to", "settings", "--project", str(project),
@@ -490,7 +490,7 @@ def test_nav_exits_3_when_the_target_screen_did_not_show_its_text(project,
     """`nav` exists to answer "did I reach that screen". Exiting 0 while the
     reach step said otherwise makes the command worthless, and quiet about it."""
     monkeypatch.setattr(client.Client, "submit_wait",
-                        lambda self, job, timeout_s=0: _nav_result(
+                        lambda self, job, timeout_s=0, **kw: _nav_result(
                             {"ok": False, "screen": "settings", "anchor": False,
                              "steps": []}))
     assert client.main(["nav", "--to", "settings", "--project", str(project),
@@ -500,7 +500,7 @@ def test_nav_exits_3_when_the_target_screen_did_not_show_its_text(project,
 
 def test_nav_exits_1_when_a_gesture_did_not_land(project, monkeypatch, capsys):
     monkeypatch.setattr(client.Client, "submit_wait",
-                        lambda self, job, timeout_s=0: _nav_result(
+                        lambda self, job, timeout_s=0, **kw: _nav_result(
                             {"ok": False, "screen": "settings", "anchor": None,
                              "steps": [{"ix": 0, "ok": False}],
                              "error": "step 0 (tap) did not change the screen"}))
@@ -513,7 +513,7 @@ def test_nav_passes_when_ocr_was_merely_unavailable(project, monkeypatch):
     """anchor None means the check was skipped, not failed -- a machine with no
     OCR backend must still be able to navigate."""
     monkeypatch.setattr(client.Client, "submit_wait",
-                        lambda self, job, timeout_s=0: _nav_result(
+                        lambda self, job, timeout_s=0, **kw: _nav_result(
                             {"ok": True, "screen": "settings", "anchor": None,
                              "steps": []}))
     assert client.main(["nav", "--to", "settings", "--project", str(project),
@@ -636,14 +636,14 @@ def test_a_test_run_that_did_not_pass_exits_nonzero(project, monkeypatch, capsys
     """A DONE job is not a green suite. A test build that crashed on load
     (measured: Windows, no output at all) used to exit 0 and read as passing."""
     monkeypatch.setattr(client.Client, "submit_wait",
-                        lambda self, job, timeout_s=0: _test_result(step))
+                        lambda self, job, timeout_s=0, **kw: _test_result(step))
     assert client.main(["test", "--project", str(project), "--prg", "t.prg"]) == 1
     assert "did not pass" in capsys.readouterr().err
 
 
 def test_a_passing_test_run_exits_zero(project, monkeypatch):
     monkeypatch.setattr(client.Client, "submit_wait",
-                        lambda self, job, timeout_s=0: _test_result(
+                        lambda self, job, timeout_s=0, **kw: _test_result(
                             {"ok": True, "passed": 1, "failed": 0, "errors": 0, "ran": 1}))
     assert client.main(["test", "--project", str(project), "--prg", "t.prg"]) == 0
 

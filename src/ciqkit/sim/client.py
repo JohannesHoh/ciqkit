@@ -22,8 +22,10 @@ CLI (see ``ciqkit sim --help``)::
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -76,6 +78,34 @@ class BrokerError(RuntimeError):
         self.code = code
         self.message = message
         self.reply = reply if reply is not None else proto.error_reply(code, message)
+
+
+# `ciqkit sim` exit code when the simulator is held or stopped by the user, the
+# same "not available, try later" code `ciqkit lease` uses (sysexits EX_TEMPFAIL).
+EX_TEMPFAIL = 75
+# How long one blocking WAIT sits in a continuous hold before it answers `held`.
+HELD_POLL_S = 30.0
+ON_HOLD_MODES = ("auto", "wait", "fail")
+
+
+def resolve_on_hold(on_hold: str | None) -> str:
+    """The explicit value, else ``CIQKIT_ON_HOLD``, else ``auto``. An unknown
+    value in the environment falls back to ``auto``; an unknown argument is a bug."""
+    if on_hold is None:
+        env = os.environ.get("CIQKIT_ON_HOLD", "").strip().lower()
+        return env if env in ON_HOLD_MODES else "auto"
+    if on_hold not in ON_HOLD_MODES:
+        raise ValueError(f"on_hold must be one of {', '.join(ON_HOLD_MODES)}, got {on_hold!r}")
+    return on_hold
+
+
+def hold_will_wait(on_hold: str, reply: dict) -> bool:
+    """Whether ``on_hold`` policy keeps waiting after this held reply."""
+    if proto.error_code(reply) != proto.E_HELD or on_hold == "fail":
+        return False
+    h = reply.get("hold") or {}
+    indefinite = h.get("until") is None or h.get("mode") == "stop"
+    return on_hold == "wait" or not indefinite
 
 
 def _check(r: dict, *, allow=()) -> dict:
@@ -161,19 +191,104 @@ class Client:
             raise BrokerError(proto.E_INTERNAL, "submit failed", r)
         return r["job_id"]
 
-    def wait(self, job_id: str, timeout_s: float = 600.0) -> dict:
-        return _check(self._rpc({"op": proto.Op.WAIT, "job_id": job_id,
-                                 "timeout_s": timeout_s}, read_timeout=timeout_s + 30),
-                      allow=(proto.E_WAIT_TIMEOUT,))
+    def wait(self, job_id: str, timeout_s: float = 600.0, *, on_hold: str = "block",
+             held_poll_s: float = 30.0) -> dict:
+        """One WAIT round trip. A ``held`` / ``user_stopped`` reply is returned,
+        not raised: like a wait timeout, the job (if any) is still in the reply.
 
-    def submit_wait(self, job: Job, timeout_s: float | None = None) -> dict:
+        ``on_hold="return"`` answers at once while the user holds the simulator;
+        ``"block"`` keeps waiting (held time is not charged to ``timeout_s``) but
+        answers ``held`` after ``held_poll_s`` of continuous hold, which is why
+        the read timeout must allow for it on top of ``timeout_s``.
+        """
+        req = {"op": proto.Op.WAIT, "job_id": job_id, "timeout_s": timeout_s,
+               "on_hold": on_hold, "held_poll_s": held_poll_s}
+        return _check(self._rpc(req, read_timeout=timeout_s + held_poll_s + 30),
+                      allow=(proto.E_WAIT_TIMEOUT, proto.E_HELD, proto.E_USER_STOPPED))
+
+    def submit_wait(self, job: Job, timeout_s: float | None = None, *,
+                    on_hold: str | None = None, on_held=None) -> dict:
         """Submit and wait. ``timeout_s`` defaults to :func:`jobs.wait_budget`,
-        so a caller only passes one to override it (the CLI's ``--max``)."""
-        jid = self.submit(job)
-        return self.wait(jid, timeout_s or jobs.wait_budget(job))
+        so a caller only passes one to override it (the CLI's ``--max``).
+
+        ``on_hold`` is what to do while the user holds the simulator
+        (``"auto"`` | ``"wait"`` | ``"fail"``; ``None`` reads ``CIQKIT_ON_HOLD``,
+        else ``"auto"``):
+
+        * ``auto``: wait through a timed hold; return the ``held`` reply as soon
+          as the hold is indefinite.
+        * ``wait``: wait even through an indefinite hold.
+        * ``fail``: return the ``held`` reply at once.
+
+        A Stop (``user_stopped``) always ends the wait. The held / user_stopped
+        reply is *returned* (``ok`` false, ``code`` set), never raised, so an
+        unattended script that reads ``r["ok"]`` does not crash; that includes a
+        SUBMIT refused because the user stopped the simulator. Re-waits always
+        use the same job id; the job is never resubmitted. A held return leaves
+        the job QUEUED in the broker (it runs after the resume): the caller
+        cancels it (``cancel(job_id)``) or keeps waiting (``wait_policy``).
+        The ``ciqkit sim`` CLI cancels its own on giving up.
+
+        The budget is charged for non-held time only. The broker already excludes
+        held time from each WAIT, but it restarts the budget per call, so this
+        loop passes on what is left. A WAIT answered ``held`` is charged its
+        elapsed time minus ``held_poll_s`` when it was a blocking wait (it sat
+        that long in the hold before answering) and the full elapsed time when
+        it was answered at once; this over- or under-charges by a few seconds.
+
+        ``on_held(reply)`` is called for every held reply, including a final one.
+        """
+        on_hold = resolve_on_hold(on_hold)
+        try:
+            jid = self.submit(job)
+        except BrokerError as e:
+            if e.code != proto.E_USER_STOPPED:
+                raise
+            if on_held is not None:
+                on_held(e.reply)
+            return e.reply
+        return self.wait_policy(jid, timeout_s or jobs.wait_budget(job),
+                                on_hold=on_hold, on_held=on_held)
+
+    def wait_policy(self, job_id: str, timeout_s: float, *, on_hold: str | None = None,
+                    on_held=None) -> dict:
+        """Wait for an existing job under the ``on_hold`` policy of
+        :meth:`submit_wait` (which is this after a submit). Same job id on every
+        re-wait."""
+        on_hold = resolve_on_hold(on_hold)
+        jid = job_id
+        remaining = float(timeout_s)
+        # "auto" asks WAIT to answer at once on a hold so an indefinite one is
+        # seen immediately; once a hold is known to be timed it blocks instead.
+        block = on_hold == "wait"
+        while True:
+            t0 = time.monotonic()
+            r = self.wait(jid, max(remaining, 1.0),
+                          on_hold="block" if block else "return",
+                          held_poll_s=HELD_POLL_S)
+            code = proto.error_code(r)
+            if code == proto.E_USER_STOPPED:
+                if on_held is not None:
+                    on_held(r)
+                return r
+            if code != proto.E_HELD:
+                return r
+            if on_held is not None:
+                on_held(r)
+            if not hold_will_wait(on_hold, r):
+                return r
+            spent = time.monotonic() - t0
+            remaining -= max(0.0, spent - HELD_POLL_S) if block else spent
+            block = True
 
     def status(self) -> dict:
         return _check(self._rpc({"op": proto.Op.STATUS}))
+
+    def peek(self) -> dict:
+        """PEEK: the broker's latest look at the screen (see Broker._peek).
+        Returned as is, error replies included: ``no_simulator`` and
+        ``no_frame`` are answers for a viewer, not failures to raise."""
+        return self._rpc({"op": proto.Op.PEEK}, read_timeout=CHEAP_RPC_TIMEOUT_S + 10.0)
 
     def bump(self, job_id: str, priority: int = Priority.URGENT) -> dict:
         return _check(self._rpc({"op": proto.Op.BUMP, "job_id": job_id,
@@ -443,10 +558,24 @@ def build_parser(prog="ciqkit sim"):
     import argparse
     p = argparse.ArgumentParser(
         prog=prog,
-        description="Drive the Connect IQ Simulator through the ciqkit broker.")
+        description="Drive the Connect IQ Simulator through the ciqkit broker.",
+        epilog="exit codes: 0 ok; 1 the job or the broker failed; 2 usage error; "
+               "3 an expected anchor was contradicted; 75 (EX_TEMPFAIL) the user "
+               "paused or stopped the simulator and the command gave up "
+               "(see --on-hold): retry later.",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    def on_hold_opt(sp):
+        sp.add_argument("--on-hold", choices=list(ON_HOLD_MODES), default=None,
+                        help="when the user has paused the simulator: auto "
+                             "(default, env CIQKIT_ON_HOLD) waits through a timed "
+                             "pause and gives up on an open-ended one or a Stop; "
+                             "wait waits even then (a Stop still ends it); fail "
+                             "gives up at once. Giving up exits 75.")
+
     def common(sp):
+        on_hold_opt(sp)
         sp.add_argument("--project", default=None, metavar="DIR",
                         help="Connect IQ project directory (default: cwd)")
         sp.add_argument("--device", default=None,
@@ -565,12 +694,23 @@ def build_parser(prog="ciqkit sim"):
         "restore",
         help="put back files a seed left patched when its process was killed")
 
-    sub.add_parser("status", help="show the broker queue")
+    sp = sub.add_parser("status", help="show the broker queue")
+    sp.add_argument("--json", action="store_true",
+                    help="print the broker's status reply as JSON")
+    sp = sub.add_parser(
+        "peek", help="save the current watch screen without touching the "
+                     "simulator (no focus, no input, allowed during a hold); "
+                     "never starts a broker or a simulator")
+    sp.add_argument("--out", required=True, metavar="PATH", help="PNG to write")
+    sp.add_argument("--device", default=None,
+                    help="device id for the display crop when no broker is "
+                         f"running (default: {proto.DEFAULT_DEVICE})")
     sp = sub.add_parser(
         "wait",
         help="re-attach to a running job and wait for its result")
     sp.add_argument("job_id")
     sp.add_argument("--timeout", type=float, default=600.0, metavar="SECONDS")
+    on_hold_opt(sp)
     sp = sub.add_parser("bump", help="raise a queued job's priority")
     sp.add_argument("job_id")
     sp.add_argument("--priority", choices=list(jobs.PRIORITIES), default="urgent")
@@ -580,11 +720,13 @@ def build_parser(prog="ciqkit sim"):
         "phone", help="set the simulated phone link (Settings > Connection Type "
                       "> BLE); DeviceSettings.phoneConnected follows it")
     sp.add_argument("state", choices=["connected", "disconnected"])
+    on_hold_opt(sp)
     sp.add_argument("--priority", choices=list(jobs.PRIORITIES))
     sp.add_argument("--urgent", action="store_true")
     sp = sub.add_parser(
         "close-aux", help="close the simulator's auxiliary windows (the "
                           "openWebPage web view, panels) and stray alerts")
+    on_hold_opt(sp)
     sp.add_argument("--priority", choices=list(jobs.PRIORITIES))
     sp.add_argument("--urgent", action="store_true")
     sub.add_parser("shutdown", help="stop the broker daemon")
@@ -620,13 +762,15 @@ _READ_ONLY = {"status", "ping", "wait", "bump", "cancel", "shutdown"}
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    if args.cmd == "peek":
+        return _peek_cmd(Client(autospawn=False), args)
     c = Client(autospawn=args.cmd not in _READ_ONLY)
 
     if args.cmd in _READ_ONLY:
         try:
             return _read_only(c, args)
         except BrokerNotRunning:
-            return _not_running(args.cmd)
+            return _not_running(args.cmd, json_out=getattr(args, "json", False))
         except BrokerError as e:
             return _refused(e, indent=2 if args.cmd == "wait" else None)
     if args.cmd == "restore":
@@ -673,9 +817,95 @@ def _sim_op(c: Client, args) -> int:
         steps = [{"kind": "close_aux"}]
     args.device = getattr(args, "device", None) or proto.DEFAULT_DEVICE
     job = _mkjob(args, "(simulator)", jobs.op_chunks(steps), args.cmd)
-    r = c.submit_wait(job)
+    r = _submit_wait(c, args, job)
     print(json.dumps(r, indent=2))
-    return jobs.verdict(r, jobs.OP).exit_code
+    return _hold_exit(r, jobs.verdict(r, jobs.OP).exit_code)
+
+
+def _hold_exit(r: dict, code: int) -> int:
+    """75 when the user's hold or Stop ended the command, else ``code``."""
+    if proto.error_code(r) in (proto.E_HELD, proto.E_USER_STOPPED):
+        return EX_TEMPFAIL
+    return code
+
+
+def _on_hold_note(on_hold: str):
+    """The ``on_held`` callback of the CLI: one stderr line per held reply."""
+    def note(r: dict):
+        tail = ("waiting, Ctrl+C to give up" if hold_will_wait(on_hold, r)
+                else "not waiting")
+        print(f"{r.get('error')} — {tail}", file=sys.stderr, flush=True)
+    return note
+
+
+def _cancel_orphan(c: Client, job, why: str) -> None:
+    """Cancel the job this CLI submitted and is giving up on, best-effort.
+
+    Without it the job stays queued in the broker, runs unattended at the
+    resume, and the retry loop a caller wraps around exit 75 (simulate.sh,
+    local-test.sh) submits a second identical one beside it. Only for a job
+    this process submitted: `sim wait <id>` re-attaches to someone else's.
+    """
+    try:
+        c.cancel(job.id)
+    except BaseException:  # noqa: BLE001
+        # Gone already (finished, cancelled by a Stop) or the broker is: nothing
+        # left to cancel, and the original outcome is what the caller needs.
+        return
+    print(f"job {job.id} cancelled ({why}); nothing is left queued, so the "
+          f"command can simply be re-run", file=sys.stderr, flush=True)
+
+
+@contextlib.contextmanager
+def _terminate_as_exit():
+    """SIGTERM/SIGHUP end the wait as an exception, so the orphan cancel runs.
+
+    Python's default for both is to end the process without unwinding, which
+    skips every ``except``: `timeout 600 ciqkit sim shot` or an agent harness
+    killing its Bash call during a long hold would leave the job queued to run
+    unattended after the resume. The previous handlers are put back afterwards.
+    Main thread only (signal.signal raises elsewhere); SIGHUP is POSIX-only.
+    """
+    def _raise(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    saved = []
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            saved.append((sig, signal.signal(sig, _raise)))
+        except (ValueError, OSError):
+            pass    # not the main thread: nothing to install, nothing to restore
+    try:
+        yield
+    finally:
+        for sig, old in saved:
+            try:
+                signal.signal(sig, old)
+            except (ValueError, OSError):
+                pass
+
+
+def _submit_wait(c: Client, args, job, timeout_s=None) -> dict:
+    on_hold = resolve_on_hold(getattr(args, "on_hold", None))
+    # The handlers stay up through the cancel too: a second TERM while the
+    # first is being cleaned up must not skip it.
+    with _terminate_as_exit():
+        try:
+            r = c.submit_wait(job, timeout_s=timeout_s, on_hold=on_hold,
+                              on_held=_on_hold_note(on_hold))
+        except BaseException:
+            # Ctrl+C ("waiting, Ctrl+C to give up"), a kill by signal, or a
+            # wait that blew up: the job would otherwise keep its place in
+            # the queue.
+            _cancel_orphan(c, job, "interrupted")
+            raise
+        if proto.error_code(r) == proto.E_HELD:
+            # A user_stopped answer needs no cancel: the Stop already cancelled it.
+            _cancel_orphan(c, job, "held")
+    return r
 
 
 def _exit(r: dict, command: str, *, explain: bool = False) -> int:
@@ -687,7 +917,7 @@ def _exit(r: dict, command: str, *, explain: bool = False) -> int:
         _hint_if_still_running(r)
     elif v.exit_code and explain:
         print(f"error: {v.reason}", file=sys.stderr)
-    return v.exit_code
+    return _hold_exit(r, v.exit_code)
 
 
 def _run_job_command(c: Client, args, proj, name) -> int:
@@ -695,7 +925,7 @@ def _run_job_command(c: Client, args, proj, name) -> int:
         job = _mkjob_screen(args, proj, name, args.name, anchor=args.anchor,
                             seed=_parse_kv(args.seed, "--seed") if args.seed else {},
                             out_dir=args.out_dir)
-        r = c.submit_wait(job, timeout_s=args.max)
+        r = _submit_wait(c, args, job, args.max)
         print(json.dumps(r, indent=2))
         return _exit(r, jobs.SHOT)
 
@@ -712,7 +942,7 @@ def _run_job_command(c: Client, args, proj, name) -> int:
             crop=not args.no_crop, frame=_frame(args),
             fit=args.fit, timeout_s=args.marker_timeout)
         job = _mkjob(args, name, chunks, f"shot-on {len(shots)}")
-        r = c.submit_wait(job, timeout_s=args.max)
+        r = _submit_wait(c, args, job, args.max)
         print(json.dumps(r, indent=2))
         return _exit(r, jobs.SHOT)
 
@@ -727,7 +957,7 @@ def _run_job_command(c: Client, args, proj, name) -> int:
             keep_frames=not args.no_frames, force=getattr(args, "force", False),
             fit=args.fit)
         job = _mkjob(args, name, chunks, f"record {args.name}")
-        r = c.submit_wait(job, timeout_s=args.max)
+        r = _submit_wait(c, args, job, args.max)
         print(json.dumps(r, indent=2))
         return _exit(r, jobs.RECORD)
 
@@ -743,7 +973,7 @@ def _run_job_command(c: Client, args, proj, name) -> int:
             prg=args.prg, anchor=args.anchor, force=getattr(args, "force", False),
             storage=getattr(args, "storage", None), fit=args.fit)
         job = _mkjob(args, name, chunks, f"nav {args.to}")
-        r = c.submit_wait(job, timeout_s=args.max)
+        r = _submit_wait(c, args, job, args.max)
         print(json.dumps(r, indent=2))
         return _exit(r, jobs.NAV, explain=True)
 
@@ -752,7 +982,7 @@ def _run_job_command(c: Client, args, proj, name) -> int:
                      jobs.test_chunks(project=proj, device=args.device, prg=args.prg,
                                       max_s=args.max),
                      f"test {name}", default_prio=Priority.BATCH)
-        r = c.submit_wait(job, timeout_s=args.max)
+        r = _submit_wait(c, args, job, args.max)
         print(json.dumps(r, indent=2))
         return _exit(r, jobs.TEST, explain=True)
 
@@ -764,13 +994,19 @@ def _read_only(c: Client, args) -> int:
     propagates as BrokerNotRunning and is reported by _not_running; every other
     socket failure is a real error and must not be disguised as one."""
     if args.cmd == "status":
-        _print_status(c.status())
+        st = c.status()
+        if getattr(args, "json", False):
+            print(json.dumps(st))
+        else:
+            _print_status(st)
         return 0
     if args.cmd == "ping":
         print(json.dumps(c.ping()))
         return 0
     if args.cmd == "wait":
-        r = c.wait(args.job_id, args.timeout)
+        on_hold = resolve_on_hold(getattr(args, "on_hold", None))
+        r = c.wait_policy(args.job_id, args.timeout, on_hold=on_hold,
+                          on_held=_on_hold_note(on_hold))
         print(json.dumps(r, indent=2))
         return _exit(r, jobs.SHOT)
     if args.cmd in ("bump", "cancel"):
@@ -804,13 +1040,16 @@ _NOT_RUNNING = ("no broker is running "
                 "(it starts on demand when you submit a shot, record or test)")
 
 
-def _not_running(cmd: str) -> int:
+def _not_running(cmd: str, json_out: bool = False) -> int:
     """No broker is listening. Whether that is an answer or an error depends on
     what was asked: `status` and `shutdown` got what they wanted, the rest did
     not. The JSON-speaking commands keep stdout machine-readable and put the
     sentence on stderr."""
     if cmd == "status":
-        print(_NOT_RUNNING)
+        if json_out:
+            print(json.dumps({"ok": True, "running": False, "jobs": []}))
+        else:
+            print(_NOT_RUNNING)
         return 0
     if cmd in ("shutdown", "ping"):
         print(json.dumps({"ok": cmd == "shutdown", "running": False}))
@@ -820,6 +1059,71 @@ def _not_running(cmd: str) -> int:
     print(f"error: {_NOT_RUNNING}, so there is no job to {verb}.",
           file=sys.stderr)
     return 1
+
+
+def _peek_cmd(c: Client, args) -> int:
+    """`sim peek --out PATH`: write the watch screen, print the reply minus the
+    image bytes. Exit 0 when a frame was written, 1 when none was available.
+
+    Never autospawns: a viewer refreshing every 2 s must not boot a broker
+    (and keep it alive) just to look. With no broker running nothing drives
+    the simulator through ciqkit, so the passive grab runs here, in-process
+    (``source: "direct"``) -- read-only, so a user hold does not stop it.
+    """
+    try:
+        r = c.peek()
+    except BrokerNotRunning:
+        r = _peek_direct(args.device)
+    png_b64 = r.pop("png_b64", None)
+    if not (r.get("ok") and png_b64):
+        print(json.dumps(r))
+        return 1
+    import base64
+    _write_atomic(args.out, base64.b64decode(png_b64))
+    r["path"] = os.path.abspath(args.out)
+    print(json.dumps(r))
+    return 0
+
+
+def _write_atomic(path: str, data: bytes) -> None:
+    """A viewer polling ``path`` never reads a half-written PNG."""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
+
+
+def _peek_direct(device: str | None) -> dict:
+    """The no-broker PEEK: one passive grab in this process."""
+    from .. import hold as holdlib
+    try:
+        h = holdlib.current()
+    except Exception:
+        h = None
+    hd = h.to_dict() if h is not None else None
+    try:
+        from .session import SimSession
+        s = SimSession()
+        # Only the display crop reads this: the device whose art to measure.
+        s.current = (None, device or proto.DEFAULT_DEVICE)
+        img, reason = s.peek()
+    except ImportError as exc:
+        return proto.error_reply(proto.E_INTERNAL, f"peek needs the sim extra "
+                                 f"(pip install \"ciqkit[sim]\"): {exc}", hold=hd)
+    except Exception as exc:     # e.g. no Screen Recording grant on macOS
+        return proto.error_reply(proto.E_INTERNAL, f"peek failed: {exc}", hold=hd)
+    if img is None:
+        return proto.error_reply(proto.E_NO_SIMULATOR,
+                                 f"no simulator window to look at: {reason}",
+                                 reason=reason, hold=hd)
+    import base64
+    import io
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return {"ok": True, "png_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
+            "captured_at": time.time(),
+            "age_s": 0.0, "stale": False, "source": "direct",
+            "running_job": None, "hold": hd}
 
 
 def _restore() -> int:
@@ -903,8 +1207,8 @@ def _shots(c: Client, args, proj, app, cfg) -> int:
                 picked.append(sc)
     if args.prg and any(sc.seed for sc in picked):
         jobs.refuse_seed_with_prg(True, args.prg, seed_name="--seed", prg_name="--prg")
-    summary, failed = [], False
-    for sc in picked:
+    summary, failed, ended = [], False, None
+    for i, sc in enumerate(picked):
         # --storage on the command line outranks the screen's own; a fixture
         # dir in the toml is relative to the project, not to the shell's cwd.
         st = args.storage or sc.storage
@@ -914,7 +1218,7 @@ def _shots(c: Client, args, proj, app, cfg) -> int:
                             seed=sc.seed, steps=sc.steps, storage=st,
                             out_dir=args.out_dir, force=True)
         try:
-            r = c.submit_wait(job, timeout_s=args.max)
+            r = _submit_wait(c, args, job, args.max)
         except (RuntimeError, OSError) as exc:
             r = {"ok": False, "error": str(exc)}
         row = screen_summary(sc.name, r)
@@ -923,6 +1227,18 @@ def _shots(c: Client, args, proj, app, cfg) -> int:
         print(json.dumps(row), flush=True)
         if not r.get("ok"):
             _hint_if_still_running(r)
+        if proto.error_code(r) in (proto.E_HELD, proto.E_USER_STOPPED):
+            # The hold ended the run: submitting the rest would only be refused
+            # or queue behind it. Say which screens never ran.
+            ended = r
+            skipped = [s.name for s in picked[i + 1:]]
+            if skipped:
+                print(json.dumps({"not_run": skipped, "code": proto.error_code(r)}),
+                      flush=True)
+                print(f"not run: {', '.join(skipped)}", file=sys.stderr)
+            break
+    if ended is not None:
+        return EX_TEMPFAIL
     return 1 if failed else 0
 
 
@@ -939,6 +1255,11 @@ def screen_summary(name: str, r: dict) -> dict:
             row["anchor"] = res.get("anchor")
     if not v.ok:
         row["error"] = v.reason
+        code = proto.error_code(r)
+        if code in (proto.E_HELD, proto.E_USER_STOPPED):
+            row["code"] = code
+            if r.get("hold"):
+                row["hold"] = r["hold"]
     return row
 
 
@@ -948,11 +1269,23 @@ def _mkjob(args, app, chunks, label, default_prio=None):
                          owner=os.environ.get("CIQKIT_SESSION_LABEL", ""), label=label)
 
 
+def _describe_hold(h: dict) -> str:
+    """One line for the hold dict STATUS carries."""
+    try:
+        from ..hold import Hold, describe
+        return describe(Hold(**{k: h[k] for k in
+                                ("until", "mode", "reason", "who", "since") if k in h}))
+    except (TypeError, ValueError, ImportError):
+        return json.dumps(h)
+
+
 def _print_status(st):
     if not st.get("ok"):
         print(json.dumps(st))
         return
     print(f"loaded: {st.get('loaded')}   current job: {st.get('current')}")
+    if st.get("hold"):
+        print(f"hold: {_describe_hold(st['hold'])}")
     rows = sorted(st.get("jobs", []), key=lambda j: (j["state"] != "running", j["eff"]))
     if not rows:
         print("  (no jobs)")

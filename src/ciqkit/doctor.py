@@ -170,6 +170,20 @@ def _preflight() -> dict:
     return {"warnings": warnings}
 
 
+def _hold_check() -> dict:
+    """An active user hold stops every simulator job; say so before someone
+    wonders why nothing runs."""
+    from . import hold
+    try:
+        h = hold.current()
+    except Exception as exc:   # never let a diagnostic break the diagnostic
+        return _check("hold", "warn", f"could not be read: {exc}")
+    if h is None:
+        return _check("hold", "ok", "none")
+    return _check("hold", "warn", hold.describe(h),
+                  notes=["  run `ciqkit resume` to lift it"])
+
+
 def _environment_checks(checks: list) -> None:
     import platform
     from .sim import preflight
@@ -185,6 +199,8 @@ def _environment_checks(checks: list) -> None:
                              f"{paths.runtime_dir()}  ({paths.privacy_note()})"))
     except Exception as exc:
         checks.append(_check("runtime dir", "fail", f"FAIL: {exc}"))
+
+    checks.append(_hold_check())
 
     sdk = preflight.detect_sdk()
     checks.append(_check("Connect IQ SDK", "ok" if sdk else "info",

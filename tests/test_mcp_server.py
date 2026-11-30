@@ -194,9 +194,12 @@ def test_record_wires_force_native_and_playback_into_the_job(
         def __init__(self, *a, **k):
             pass
 
-        def submit_wait(self, job, timeout_s=0):
+        def submit(self, job):
             captured["job"] = job
-            return {"ok": True, "job": {"id": "j", "results": []}}
+            return "j"
+
+        def wait(self, jid, timeout_s=0, **kw):
+            return {"ok": True, "job": {"id": jid, "results": []}}
 
     monkeypatch.setattr(mcp_server, "Client", FakeClient)
     mcp_server._call_tool("ciqsim_record",
@@ -214,9 +217,12 @@ def _fake_client(monkeypatch, captured):
         def __init__(self, *a, **k):
             pass
 
-        def submit_wait(self, job, timeout_s=0):
+        def submit(self, job):
             captured["job"] = job
-            return {"ok": True, "job": {"id": "j", "results": []}}
+            return "j"
+
+        def wait(self, jid, timeout_s=0, **kw):
+            return {"ok": True, "job": {"id": jid, "results": []}}
 
     monkeypatch.setattr(mcp_server, "Client", FakeClient)
 
@@ -360,7 +366,7 @@ class _FakeBroker:
                 broker.submitted.set()
                 return jid
 
-            def wait(self, jid, timeout_s=600.0):
+            def wait(self, jid, timeout_s=600.0, **kw):
                 with broker.cond:
                     broker.cond.wait_for(
                         lambda: broker.released or jid in broker.cancelled, 30)

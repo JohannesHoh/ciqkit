@@ -27,6 +27,11 @@ ciqkit layout --round shots/*.png                  # --rect for venusq2
 With the MCP servers in `.mcp.json` the same is available as `ciqsim_test`,
 `ciqsim_shot`, `ciqsim_shots`, `ciqsim_nav` and `ciqsim_doctor`.
 
+If a result says `code: "held"` the developer has paused the simulator: do not
+retry or resubmit, do other work, and call `ciqsim_wait` after the `until` time.
+On `code: "user_stopped"`, report what did not run and stop. Never run
+`ciqkit resume` yourself.
+
 ## Verify every UI change
 
 A build that compiles is not a screen that looks right. After changing anything

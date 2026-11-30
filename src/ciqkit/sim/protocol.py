@@ -136,6 +136,13 @@ class Job:
     # work it is making wait.
     waiting_since: float | None = None
     waited_total: float = 0.0
+    # The clock is stopped because the user holds the simulator (see
+    # freeze_aging), not because the job is running: thaw_aging restarts it.
+    aging_frozen: bool = False
+    # Machine-readable reason next to `error`, set only where a front-end must
+    # branch on it (E_USER_STOPPED). Server-owned like `error`: never read from
+    # the wire, so a client cannot pass its own job off as stopped by the user.
+    error_code: str | None = None
 
     # Effective priority: ages toward more-urgent the longer a job WAITS, so a
     # flood of urgent work cannot starve a batch job forever. One tier per
@@ -196,6 +203,24 @@ class Job:
         """Called when the job is queued or preempted back into the queue."""
         if self.waiting_since is None:
             self.waiting_since = now if now is not None else time.time()
+
+    def freeze_aging(self, now: float | None = None) -> None:
+        """Bank the current waiting spell and stop the clock for a user hold.
+
+        Waiting behind a hold is nobody's queueing delay: counting it let every
+        BATCH job of a long pause age to the top and overtake the interactive
+        work submitted after it. Idempotent; a RUNNING job (no clock) is left
+        alone.
+        """
+        if self.waiting_since is not None:
+            self.mark_running(now)
+            self.aging_frozen = True
+
+    def thaw_aging(self, now: float | None = None) -> None:
+        """Restart a clock :meth:`freeze_aging` stopped (the hold has lifted)."""
+        if self.aging_frozen:
+            self.aging_frozen = False
+            self.mark_waiting(now)
 
     def expected_total_s(self) -> float:
         return sum(c.expected_s for c in self.chunks[self.chunk_ix:])
@@ -470,13 +495,18 @@ def validate_job(job: Job) -> list[str]:
 # Verbs the client sends. One JSON object per line.
 class Op:
     SUBMIT = "submit"      # {op, job}                       -> {ok, job_id}
-    WAIT = "wait"          # {op, job_id, timeout_s}         -> {ok, job} (final)
-    STATUS = "status"      # {op}                            -> {ok, jobs:[...], current}
+    WAIT = "wait"          # {op, job_id, timeout_s, on_hold?, held_poll_s?} -> {ok, job}
+    STATUS = "status"      # {op}                     -> {ok, jobs:[...], current, hold}
     BUMP = "bump"          # {op, job_id, priority}          -> {ok}
     CANCEL = "cancel"      # {op, job_id}                    -> {ok}
     PING = "ping"          # {op} -> {ok, pid, uptime_s, version, install, as_app}
     PREFLIGHT = "preflight"  # {op, request?} -> {ok, passed, as_app, error?, ...}
     SHUTDOWN = "shutdown"  # {op}                            -> {ok}  (admin/tests)
+    # A passive look at the watch screen for a viewer (never focuses, clicks or
+    # launches anything; answered during a user hold too). {op, device?} ->
+    # {ok, png_b64, captured_at, age_s, stale, source: live|cache|job,
+    #  running_job, hold}. See Broker._peek.
+    PEEK = "peek"
 
 
 # What a broker that has been told to stop answers a SUBMIT with. A client that
@@ -495,8 +525,22 @@ E_WAIT_TIMEOUT = "wait_timeout"     # WAIT gave up; the job is still live (reply
 E_UNAUTHORIZED = "unauthorized"     # the TCP transport's token check failed
 E_BUSY = "busy"                     # out of connection slots; retry shortly
 E_INTERNAL = "internal"             # the broker failed answering, or no `code` at all
+# The user holds the simulator (`ciqkit hold`). The job is still queued and runs
+# by itself after the resume: not a failure, and NOT a reason to resubmit or
+# retry. The reply carries `job` (as wait_timeout does) and `hold` (Hold.to_dict:
+# until, resume_in_s, mode, reason).
+E_HELD = "held"
+# The user's Stop hold cancelled this job (or refused its SUBMIT). Final: it will
+# not run by itself; the user decides when to start again.
+E_USER_STOPPED = "user_stopped"
+# PEEK: there is no simulator window to look at (not running, minimised, or on
+# another Space). The reply's `reason` says which. Never fixed by launching one.
+E_NO_SIMULATOR = "no_simulator"
+# PEEK: a job is driving the simulator and no frame has been seen yet. Retry.
+E_NO_FRAME = "no_frame"
 ERROR_CODES = frozenset({E_SHUTTING_DOWN, E_NO_SUCH_JOB, E_INVALID, E_BAD_REQUEST,
-                         E_WAIT_TIMEOUT, E_UNAUTHORIZED, E_BUSY, E_INTERNAL})
+                         E_WAIT_TIMEOUT, E_UNAUTHORIZED, E_BUSY, E_INTERNAL,
+                         E_HELD, E_USER_STOPPED, E_NO_SIMULATOR, E_NO_FRAME})
 
 # A broker from before codes answers with text alone. Its exact messages, and
 # the prefixes of the ones it built, so a newer client still tells them apart.

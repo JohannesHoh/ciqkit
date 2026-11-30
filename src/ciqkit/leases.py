@@ -36,6 +36,7 @@ import sys
 import time
 from contextlib import contextmanager
 
+from . import hold
 from ._compat import IS_WIN, open_lock_file, try_lock, unlock
 from ._compat import pid_alive as _compat_pid_alive
 
@@ -73,6 +74,21 @@ def _held_in_env(name: str) -> bool:
 
 class LeaseTimeout(RuntimeError):
     """Raised when a lease could not be acquired within the timeout."""
+
+
+class LeaseHeld(LeaseTimeout, hold.SimulatorHeld):
+    """The user holds the simulator (``ciqkit hold``), so ``sim`` cannot be taken.
+
+    A LeaseTimeout subclass on purpose: every existing ``except LeaseTimeout``
+    in callers' scripts keeps working unchanged.
+    """
+
+    def __init__(self, h):
+        hold.SimulatorHeld.__init__(self, h)
+        self.args = (hold.describe(h),)
+
+    def __str__(self) -> str:
+        return hold.describe(self.hold)
 
 
 def _safe_name(name: str) -> str:
@@ -123,7 +139,7 @@ def _pid_alive(pid: int) -> bool:
 
 @contextmanager
 def lease(name: str, timeout: float = DEFAULT_TIMEOUT, meta: dict | None = None,
-          log=None, should_stop=None):
+          log=None, should_stop=None, wait_held: bool = False):
     """Hold an exclusive lease on `name` for the duration of the with-block.
 
     Blocks until acquired or `timeout` seconds elapse (then raises
@@ -132,6 +148,11 @@ def lease(name: str, timeout: float = DEFAULT_TIMEOUT, meta: dict | None = None,
     stderr). `should_stop` is an optional callable() -> bool polled while
     waiting; when it turns true the wait ends early with LeaseTimeout -- a
     daemon told to shut down must not sit out the rest of a long timeout.
+
+    For ``sim`` only, a fresh acquire while the user holds the simulator raises
+    LeaseHeld at once (a LeaseTimeout subclass); ``wait_held=True`` polls until
+    the hold lifts instead, within `timeout`, then raises LeaseHeld if still
+    held. Re-entrant holders skip this: the gesture layer stops them.
     """
     if log is None:
         def log(msg):
@@ -142,9 +163,23 @@ def lease(name: str, timeout: float = DEFAULT_TIMEOUT, meta: dict | None = None,
         yield
         return
 
+    deadline = time.time() + timeout
+    if name == "sim":
+        announced_hold = False
+        while True:
+            h = hold.current()
+            if h is None:
+                break
+            if not wait_held or time.time() >= deadline or (
+                    should_stop is not None and should_stop()):
+                raise LeaseHeld(h)
+            if not announced_hold:
+                log(f"[lease] waiting for the hold to lift: {hold.describe(h)}")
+                announced_hold = True
+            time.sleep(_POLL)
+
     lock_path, holder_path = _paths(name)
     fd = open_lock_file(lock_path)
-    deadline = time.time() + timeout
     announced = False
     try:
         while not try_lock(fd):

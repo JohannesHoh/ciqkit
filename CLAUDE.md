@@ -99,6 +99,9 @@ cli.py  ──►  sim/client.py ──sim/transport.py (JSON lines)──►  s
   per-uid 0700 on POSIX, `%LOCALAPPDATA%\ciqkit\runtime` with a protected
   user+SYSTEM ACL on Windows. Leases are OS file locks (kernel-released, so no
   stale locks) and reentrant across a process tree via an inherited env var.
+* **`hold.py`** — the user hold (`ciqkit hold` / `resume`): a JSON file in the runtime
+  dir. Stdlib-only and outside `sim/`, like `sdk.py`, because the broker, `leases.py`
+  and the capture layer all read it.
 * **`_compat.py` / `_winapi.py`** — every primitive POSIX and Windows spell
   differently lives here: pid liveness (**never `os.kill(pid, 0)`** — on
   Windows 0 is CTRL_C_EVENT: dead pids read alive and the caller gets Ctrl+C),
@@ -180,6 +183,10 @@ cli.py  ──►  sim/client.py ──sim/transport.py (JSON lines)──►  s
 * **The socket is a command channel** (a job can build a project and patch its
   source), which is why every runtime path is private, per-uid and 0700. See
   SECURITY.md before touching `paths.py` or the socket.
+* **A user hold is honoured everywhere.** The broker stops at the next chunk boundary,
+  the `sim` lease refuses, and the gesture layer raises. `held` is never a failure and
+  is never retried as a new job. No agent-facing tool may lift a hold: the MCP server
+  has `ciqsim_wait`, and deliberately no hold or resume tool.
 * **No persistence in the broker.** The job table is in memory on purpose; every
   command is cheap to re-issue.
 
@@ -208,7 +215,7 @@ the working tree is CRLF; git normalises on commit.
 · `CIQKIT_APP_SIGN=adhoc` (tests) · `CIQKIT_BASH` · `CIQKIT_OCR_LANG` · `CIQSIM_TRANSPORT`
 · `CIQSIM_SOCK` · `CIQSIM_IDLE_EXIT_S` (600) · `CIQSIM_SIM_LEASE_TIMEOUT_S` ·
 `CIQSIM_ZOMBIE_GRACE_S` (60) · `CIQSIM_JOB_RETENTION_S` (900) · `CIQSIM_SHUTDOWN_GRACE_S` (20) ·
-`CIQKIT_SESSION_LABEL` · `CIQKIT_LOG_LEVEL` (`DEBUG` adds per-frame face-detector
+`CIQKIT_SESSION_LABEL` · `CIQKIT_ON_HOLD` (`auto`|`wait`|`fail`, default `auto`: how CLI job commands treat a user hold) · `CIQKIT_LOG_LEVEL` (`DEBUG` adds per-frame face-detector
 reasoning — first thing to enable when a screenshot comes out wrong) ·
 `XDG_RUNTIME_DIR`.
 

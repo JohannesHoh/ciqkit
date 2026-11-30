@@ -28,6 +28,7 @@ Tools:
   ciqsim_nav    {to,steps,...}     run gestures, verify the target screen
   ciqsim_test   {project,prg?}     run a -t build, structured pass/fail (BATCH)
   ciqsim_doctor {project?}         environment (+ project) checks, structured
+  ciqsim_wait   {job_id,max_s?}    collect a job a `held` answer left queued
   ciqsim_bump   {job_id}           raise a job's priority (jump the queue)
   ciqsim_cancel {job_id}
 """
@@ -42,7 +43,8 @@ import time
 
 from . import jobs
 from .client import BrokerError, BrokerNotRunning, Client
-from .protocol import DEFAULT_PLAYBACK_MS, Priority
+from .protocol import (DEFAULT_PLAYBACK_MS, ChunkKind, E_HELD, E_USER_STOPPED, Priority,
+                       error_code)
 
 from .. import __version__
 
@@ -95,6 +97,10 @@ def _prio(args: dict) -> int:
 
 
 # ── tool schemas ──────────────────────────────────────────────────────────────
+# Agents get no hold/resume tool, on purpose: a hold is the user's, and an agent
+# that could lift it could take the computer back from them. The skill text says
+# the same. tests/test_mcp_hold.py fails if such a tool appears.
+WAIT_DEFAULT_S = 600.0
 TOOLS = [
     {
         "name": "ciqsim_status",
@@ -110,7 +116,8 @@ TOOLS = [
                        "loaded (not the watchface) -> crop the watch face -> save "
                        "the PNG. Returns the PNG path. The default is the bare "
                        "cropped face; pass framed:true for the store-listing "
-                       "render on the SDK device image (contains Garmin artwork).",
+                       "render on the SDK device image (contains Garmin artwork)."
+                       " A `held` result means the user has the computer, not a failure.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -162,7 +169,8 @@ TOOLS = [
                        "one framed PNG per screen at <out_dir>/<name>.png. Each "
                        "screen is its own broker job, cold-loaded, run in order. "
                        "Returns {ok, screens: [{screen, ok, path, error?}]}; ok "
-                       "is false if any screen failed.",
+                       "is false if any screen failed."
+                       " A `held` result means the user has the computer, not a failure.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -203,7 +211,8 @@ TOOLS = [
                        "like ciqsim_shot's framed render (contains Garmin "
                        "artwork), with the geometry detected once so the clip "
                        "never jitters. An optional seed patches constants in "
-                       "source/Constants.mc for the build and restores them after.",
+                       "source/Constants.mc for the build and restores them after."
+                       " A `held` result means the user has the computer, not a failure.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -257,7 +266,8 @@ TOOLS = [
         "name": "ciqsim_test",
         "description": "Run a CIQ unit-test build (monkeydo -t) through the broker "
                        "at BATCH priority and return a structured pass/fail report. "
-                       "Preemptible by an urgent screenshot.",
+                       "Preemptible by an urgent screenshot."
+                       " A `held` result means the user has the computer, not a failure.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -280,7 +290,8 @@ TOOLS = [
                        "(build if no prg -> load-verify -> gestures) and verify "
                        "the target screen was reached. ok is false when a "
                        "gesture did not land or the expected anchor text was "
-                       "contradicted, even though the job itself completed.",
+                       "contradicted, even though the job itself completed."
+                       " A `held` result means the user has the computer, not a failure.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -348,6 +359,26 @@ TOOLS = [
         },
     },
     {
+        "name": "ciqsim_wait",
+        "description": "Wait for a job that is already queued, by id. Use it after a "
+                       "ciqsim_* call answered `held` (the user paused the simulator "
+                       "and your job is still queued): call it again after the "
+                       "`until_local` time. Also collects a job whose earlier wait "
+                       "timed out. Answers like the tool that submitted the job, "
+                       "`held` included; it never blocks while the user holds the "
+                       "simulator. Never resubmit a held job.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string"},
+                "max_s": {"type": "number", "default": WAIT_DEFAULT_S,
+                          "description": "longest to wait for the job, seconds "
+                                         "(time the user holds the simulator "
+                                         "does not count)"}},
+            "required": ["job_id"],
+        },
+    },
+    {
         "name": "ciqsim_bump",
         "description": "Raise a queued/running job's priority so it runs next "
                        "(e.g. push a screenshot ahead of a long regression run).",
@@ -373,15 +404,18 @@ def _call_tool(name: str, args: dict) -> str:
     # Looking at the queue must not create one. With autospawn these three would
     # boot a broker that then idles for ten minutes, so an agent that merely
     # checked status has silently started a daemon.
-    if name in ("ciqsim_status", "ciqsim_bump", "ciqsim_cancel"):
+    if name in ("ciqsim_status", "ciqsim_bump", "ciqsim_cancel", "ciqsim_wait"):
         c = Client(autospawn=False)
         try:
             if name == "ciqsim_status":
-                return json.dumps(c.status(), indent=2)
+                return json.dumps(_status_with_hold(c.status()), indent=2)
+            if name == "ciqsim_wait":
+                return json.dumps(_wait_tool(c, args), indent=2)
             if name == "ciqsim_bump":
                 return json.dumps(c.bump(
                     args["job_id"],
                     jobs.priority(args.get("priority") or "urgent")))
+            _forget_held([args["job_id"]])
             return json.dumps(c.cancel(args["job_id"]))
         except BrokerError as e:
             # The broker's answer, not a tool failure: `no such job` is routine
@@ -504,7 +538,8 @@ def _shots_tool(c, args: dict) -> dict:
     device = _device(args, proj)
     prio = _prio(args)
     storage = args.get("storage")
-    rows = []
+    rows: list = []
+    interrupted = None       # the first held / user_stopped answer
     for sc in picked:
         st = storage or sc.storage
         if st and not storage and st not in ("fresh", "keep"):
@@ -519,13 +554,30 @@ def _shots_tool(c, args: dict) -> dict:
             r = _submit_wait(c, job)
         except (RuntimeError, OSError) as exc:
             r = {"ok": False, "error": str(exc)}
+        if error_code(r) in (E_HELD, E_USER_STOPPED):
+            # A hold stops the rest of the list: the next screen would only
+            # queue behind the one the user is making wait.
+            interrupted = r
+            rows.append({"screen": sc.name, "ok": False, "code": error_code(r),
+                         "job_id": (r.get("job") or {}).get("id")})
+            break
         rows.append(screen_summary(sc.name, r))
-    return {"ok": all(r["ok"] for r in rows), "screens": rows}
+    if interrupted is None:
+        return {"ok": all(r["ok"] for r in rows), "screens": rows}
+    not_run = [sc.name for sc in picked[len(rows):]]
+    out = _interrupted(interrupted)
+    out["screens"] = rows
+    out["not_run"] = not_run
+    out["note"] += (f" Screens not run: {', '.join(not_run) or 'none'}"
+                    " (they were not submitted).")
+    return out
 
 
 def _result_summary(r: dict, command: str = jobs.JOB) -> dict:
     """The tool's answer to a finished WAIT; ``ok``/``error`` are
     :func:`jobs.verdict`'s, everything else is formatting."""
+    if error_code(r) in (E_HELD, E_USER_STOPPED):
+        return _interrupted(r)
     job = r.get("job", {})
     v = jobs.verdict(r, command)
     # `error` is the job's own error, else the broker's answer to the WAIT
@@ -545,6 +597,86 @@ def _result_summary(r: dict, command: str = jobs.JOB) -> dict:
     for res in job.get("results", []):
         out.setdefault("steps", []).append({res.get("kind"): res.get("result")})
     return out
+
+
+def _interrupted(r: dict) -> dict:
+    """The answer for a job the user's hold got in front of. Never an error:
+    the agent did nothing wrong and the job is not lost."""
+    job = r.get("job") or {}
+    jid = job.get("id")
+    h = r.get("hold") or {}
+    # A held answer in stop mode is a stop too: the WAIT saw the Stop file
+    # before the scheduler reached its next boundary and cancelled the job. It
+    # is not queued and will not run after any resume. (The CLI's
+    # hold_will_wait treats mode "stop" as final the same way.)
+    if error_code(r) == E_USER_STOPPED or h.get("mode") == "stop":
+        return {"ok": False, "code": E_USER_STOPPED, "job_id": jid,
+                "note": ("The user stopped the simulator, so this job was "
+                         "cancelled and nothing was captured. Tell the user what "
+                         "did not run. Do not retry or resubmit it.")}
+    until = h.get("until_local")
+    brief = {"until_local": until, "resume_in_s": h.get("resume_in_s"),
+             "mode": h.get("mode"), "reason": h.get("reason")}
+    if until:
+        when = f"The user has paused the simulator until {until}. "
+        todo = f"Do other work and call ciqsim_wait(job_id) after {until}."
+    else:
+        when = "The user has paused the simulator until they resume it. "
+        todo = ("The pause has no end time: tell the user what is waiting "
+                "(this job_id) and stop.")
+    note = ("The user is using the computer. " + when
+            + "The job is queued and runs by itself after the resume. "
+            "Do NOT resubmit, retry or loop. " + todo
+            + " Never try to lift the hold yourself.")
+    return {"ok": False, "code": E_HELD, "job_id": jid, "still_queued": True,
+            "hold": brief, "note": note}
+
+
+def _status_with_hold(st: dict) -> dict:
+    """Spell out an active hold in the status reply, so an agent reads one line."""
+    h = st.get("hold") if isinstance(st, dict) else None
+    if isinstance(h, dict):
+        from .. import hold as _hold
+        try:
+            st["hold_note"] = _hold.describe(_hold.Hold(
+                until=h.get("until"), mode=h.get("mode") or "pause",
+                reason=h.get("reason") or "", who=h.get("who") or "user",
+                since=h.get("since") or 0.0))
+        except Exception:  # noqa: BLE001 -- a description is a courtesy
+            log.debug("could not describe hold %r", h, exc_info=True)
+    return st
+
+
+def _wait_tool(c, args: dict) -> dict:
+    """``ciqsim_wait``: WAIT on an existing job; never blocks through a hold."""
+    jid = args["job_id"]
+    max_s = float(args.get("max_s") or WAIT_DEFAULT_S)
+    r = c.wait(jid, max(1.0, max_s), on_hold="return")
+    if error_code(r) != E_HELD or (r.get("hold") or {}).get("mode") == "stop":
+        _forget_held([jid])
+    else:
+        # A job id from an earlier MCP process was never tracked here; answered
+        # held again it is still queued, and the EOF cancel has to know it.
+        with _inflight_lock:
+            _held_jobs.add(jid)
+    return _result_summary(r, _verdict_command(r.get("job") or {}))
+
+
+def _verdict_command(job: dict) -> str:
+    """The verdict a collected job gets, from the tool that submitted it.
+
+    A nav job collected through ciqsim_wait must answer exactly as ciqsim_nav
+    would: ``ok`` folds in the reach step (anchor contradicted, screen not
+    reached). The generic JOB verdict calls that job fine, and an agent then
+    treats a screen nobody verified as reached.
+    """
+    label = str(job.get("label") or "")
+    # Not job["chunks"]: the broker's job dict carries that as an int count.
+    kinds = [res.get("kind") for res in job.get("results") or []
+             if isinstance(res, dict)]
+    if label.startswith("nav") or ChunkKind.REACH in kinds:
+        return jobs.NAV
+    return jobs.JOB
 
 
 def _nav_summary(r: dict) -> dict:
@@ -596,30 +728,56 @@ _out_lock = threading.Lock()         # one writer at a time on the JSON-RPC stdo
 _tls = threading.local()             # .call: the _Call the current worker serves
 
 
-def _submit_wait(c, job) -> dict:
-    """``Client.submit_wait``, in two steps when serving a tracked tools/call so
-    the call learns its job id before the long wait and a cancel can reach it.
+# Jobs a `held` answer left queued. Their tools/call is over, so nothing tracks
+# them any more; on stdin EOF nobody will ever collect them, so they are
+# cancelled with the in-flight ones. Guarded by _inflight_lock.
+_held_jobs: set = set()
 
-    Outside a worker (a direct ``_call_tool``) it is plain ``submit_wait``.
-    A wait *timeout* is still not a cancellation: only a client's
-    notifications/cancelled, or stdin EOF, cancels the job.
+
+def _forget_held(job_ids) -> None:
+    with _inflight_lock:
+        _held_jobs.difference_update(job_ids)
+
+
+def _submit_wait(c, job) -> dict:
+    """Submit, then wait with ``on_hold="return"``: a user hold answers at once
+    (an agent must never sit in a tool call while the user has the computer).
+
+    Two steps in a tracked tools/call so it learns its job id before the long
+    wait and a cancel can reach it. A wait *timeout* is still not a
+    cancellation: only a client's notifications/cancelled, or stdin EOF,
+    cancels the job.
     """
     call = getattr(_tls, "call", None)
-    if call is None:
-        return c.submit_wait(job)
-    with _inflight_lock:
-        if call.stopping:
+    if call is not None:
+        with _inflight_lock:
+            if call.stopping:
+                raise _Cancelled()
+    try:
+        jid = c.submit(job)
+    except BrokerError as e:
+        if e.code == E_USER_STOPPED:
+            return {"ok": False, "code": E_USER_STOPPED, "error": str(e),
+                    "job": {}, "hold": (e.reply or {}).get("hold")}
+        raise
+    if call is not None:
+        with _inflight_lock:
+            call.job_ids.append(jid)
+            late = call.stopping
+        if late:
+            # The cancel arrived while SUBMIT was on the wire, so it could not
+            # have seen this id: cancel it here rather than leave it queued.
+            _cancel_jobs([jid])
             raise _Cancelled()
-    jid = c.submit(job)
-    with _inflight_lock:
-        call.job_ids.append(jid)
-        late = call.stopping
-    if late:
-        # The cancel arrived while SUBMIT was on the wire, so it could not have
-        # seen this id: cancel it here rather than leave it queued.
-        _cancel_jobs([jid])
-        raise _Cancelled()
-    return c.wait(jid, jobs.wait_budget(job))
+    r = c.wait(jid, jobs.wait_budget(job), on_hold="return")
+    if error_code(r) == E_HELD and (r.get("hold") or {}).get("mode") != "stop":
+        with _inflight_lock:
+            _held_jobs.add(jid)
+            if call is not None and jid in call.job_ids:
+                # Left queued on purpose: a later cancel of this (finished)
+                # call must not take the job the user is merely delaying.
+                call.job_ids.remove(jid)
+    return r
 
 
 def _cancel_jobs(job_ids) -> None:
@@ -694,6 +852,8 @@ def _cancel_all() -> None:
             if not call.stopping:    # an already-cancelled call's jobs were too
                 call.stopping = True
                 job_ids += call.job_ids
+        job_ids += _held_jobs        # queued by a held answer; nobody collects them
+        _held_jobs.clear()
     _cancel_jobs(job_ids)
 
 

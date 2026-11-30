@@ -7,6 +7,8 @@ helpers are read through the ``screenshot_utils`` module at call time, so
 """
 import os
 
+from .. import hold as _hold
+
 
 def _su():
     from . import screenshot_utils
@@ -106,6 +108,11 @@ def ensure_simulator():
     hwnd = _su().find_sim_window()
     if hwnd:
         return hwnd
+    # Opening the simulator takes the foreground, and Stop exists to leave it
+    # closed: a sweep that outlives the hold's start (its gestures raise, its
+    # recovery calls this) must not bring the window back in front of the user.
+    # After the early return: an already-open simulator is not touched here.
+    _hold.check()
     if not _su()._sdk:
         raise _su().SimulatorLaunchError(
             "Connect IQ SDK not found: screenshot_utils.init(sdk, project) has "
@@ -198,14 +205,27 @@ def _restart_simulator():
     scoping is our own logon session -- ``taskkill /im simulator.exe``, what
     this used to run, kills every user's simulator when run elevated.
     """
-    hwnd = _su().find_sim_window()
-    if hwnd:
-        _su().log.info("restarting the Connect IQ simulator")
-        if _su().IS_WIN:
-            from .. import _winapi
-            for pid in _winapi.pids_named("simulator.exe"):
-                _winapi.terminate(pid)
-        elif _su().IS_MAC:
-            _su()._pkill_best_effort(["-x", "-u", str(os.getuid()), "simulator"])
-        _su().time.sleep(2)
+    _hold.check()       # before the kill, not only before the relaunch
+    _quit_simulator("restarting")
     return _su().ensure_simulator()
+
+
+def _quit_simulator(why: str = "closing") -> bool:
+    """Kill the CIQ simulator without relaunching it. True if one was running.
+
+    The kill half of :func:`_restart_simulator`, with the same uid / logon
+    session scoping; the user hold's Stop mode uses it on its own ("I'm done
+    for today": close the window, do not bring it back).
+    """
+    hwnd = _su().find_sim_window()
+    if not hwnd:
+        return False
+    _su().log.info("%s the Connect IQ simulator", why)
+    if _su().IS_WIN:
+        from .. import _winapi
+        for pid in _winapi.pids_named("simulator.exe"):
+            _winapi.terminate(pid)
+    elif _su().IS_MAC:
+        _su()._pkill_best_effort(["-x", "-u", str(os.getuid()), "simulator"])
+    _su().time.sleep(2)
+    return True

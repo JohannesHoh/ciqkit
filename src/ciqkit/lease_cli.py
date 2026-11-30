@@ -6,7 +6,7 @@ automatically. Python callers import :mod:`ciqkit.leases` directly instead.
 
 Usage::
 
-    ciqkit lease <resource> [--timeout S] [--who LABEL] -- <cmd> [args...]
+    ciqkit lease <resource> [--timeout S] [--who LABEL] [--wait-held] -- <cmd> [args...]
     ciqkit lease status
     ciqkit lease release <resource>
 
@@ -15,7 +15,8 @@ Usage::
 
 Exit codes:
     the command's own exit code on success
-    75  (EX_TEMPFAIL) if the lease could not be acquired within --timeout
+    75  (EX_TEMPFAIL) if the lease could not be acquired within --timeout, or
+        the user holds the simulator (``sim`` only; --wait-held waits it out)
 """
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ import signal
 import subprocess
 import sys
 
+from . import hold
 from . import leases as leaselib
 from ._compat import IS_WIN
 
@@ -121,6 +123,9 @@ def _run_child_windows(cmd) -> int:
 def _run(args) -> int:
     if args.resource == "status":
         held = leaselib.status()
+        h = hold.current()
+        if h is not None:
+            print(f"HOLD: {hold.describe(h)}")
         if not held:
             print("no leases held")
             return 0
@@ -140,7 +145,7 @@ def _run(args) -> int:
         return 2
 
     try:
-        with leaselib.lease(args.resource, timeout=args.timeout,
+        with leaselib.lease(args.resource, timeout=args.timeout, wait_held=args.wait_held,
                             meta={"who": args.who} if args.who else None):
             return _run_child(args.cmd)
     except leaselib.LeaseTimeout as exc:
@@ -188,6 +193,9 @@ def main(argv=None) -> int:
     p.add_argument("--timeout", type=float, default=leaselib.DEFAULT_TIMEOUT,
                    help="seconds to wait for the lease (default %(default)s)")
     p.add_argument("--who", default=None, help="holder label for status output")
+    p.add_argument("--wait-held", action="store_true",
+                   help="for 'sim': wait (within --timeout) for the user's hold to "
+                        "lift instead of failing at once")
     args = p.parse_args(head)
     args.cmd = cmd
     return _run(args)

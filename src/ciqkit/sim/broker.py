@@ -22,7 +22,9 @@ The control socket is a command channel -- see SECURITY.md and
 """
 from __future__ import annotations
 
+import base64
 import dataclasses
+import io
 import logging
 import math
 import os
@@ -39,6 +41,7 @@ from . import transport
 from .._compat import open_lock_file, try_lock
 from .protocol import Job, Chunk, ChunkKind, JobState, Op
 from .session import SimSession, SimError
+from .. import hold as holdlib
 from .. import leases as leaselib
 
 IDLE_EXIT_S = float(os.environ.get("CIQSIM_IDLE_EXIT_S", "600"))   # 10 min
@@ -93,6 +96,36 @@ MAX_LINE = 1024 * 1024
 # the Toolhelp tree walk are slower there, and that has not been measured on a
 # real build yet.
 BUDGET_MARGIN_S = 10.0 if sys.platform == "win32" else 5.0
+# How often the scheduler re-reads the user hold while held. The CLI that writes
+# or removes the hold file sends the broker no notification, so a resume is
+# seen within this; a timed hold's own end is waited for exactly.
+HOLD_POLL_S = 2.0
+# WAIT's on_hold="block": the longest one WAIT sits through a continuous hold
+# before answering E_HELD anyway, so a client can show progress and keep its own
+# socket read timeout bounded. It re-issues WAIT on the same job id.
+HELD_POLL_DEFAULT_S = 30.0
+HELD_POLL_MIN_S = 0.2
+HELD_POLL_MAX_S = 600.0
+# PEEK (a viewer's look at the watch screen). A frame younger than this is
+# served from the cache without a grab, so a phone refreshing every 2 s, or
+# several viewers at once, cost at most one passive grab per interval.
+PEEK_FRESH_S = 1.5
+# One passive grab's budget on the worker. Overrunning it is a wedged session
+# call like any other (see _serve_peek).
+PEEK_MAX_S = 10.0
+# How long a PEEK waits for the scheduler to reach a boundary and grab before
+# it answers with the latest frame it has, marked stale.
+PEEK_WAIT_S = 4.0
+
+
+class _PeekRequest:
+    """One pending passive grab; every PEEK arriving before it is done shares it."""
+
+    def __init__(self):
+        self.created = time.time()
+        self.taken = False
+        self.done = threading.Event()
+        self.result = None      # cache entry dict, or an error reply
 
 log = logging.getLogger("ciqkit.sim.broker")
 
@@ -134,6 +167,20 @@ class Broker:
         # WAIT then answers ok=False naming the patch, instead of waiting on a
         # restore that will never run here.
         self._restore_abandoned = ""
+        # (since, mode) of the user hold whose one-off work (restore, forced
+        # reload, Stop's cancel + quit) has been done; None when not held.
+        self._held_key = None
+        # When this broker came up. A Stop that began BEFORE that was acted on by
+        # an earlier broker (or never needed acting on: nothing was running);
+        # the file outlives a broker that idle-exited, and the simulator now up
+        # is one the user opened since.
+        self._born = time.time()
+        # PEEK: the latest display frame {png, captured_at, source}, the grab
+        # the scheduler thread owes (or is making), and whether a chunk is in
+        # flight (then nothing grabs: the session is the chunk's).
+        self._peek_cache = None
+        self._peek_req = None
+        self._chunk_running = False
 
     # ── job selection ─────────────────────────────────────────────────────────
     def _runnable(self):
@@ -277,6 +324,22 @@ class Broker:
             if self._stop:
                 # A restore that could not be stopped: same as a wedged worker.
                 break
+            # Before the hold check: a peek is read-only and is answered during
+            # a user hold too. This is a boundary, so nothing else is in the
+            # session.
+            self._serve_peek()
+            if self._stop:
+                break
+            # The user hold, read at every chunk boundary -- the only point at
+            # which this thread may stop driving -- and before the lease below,
+            # so a held broker never even asks for the simulator. Read OUTSIDE
+            # the lock: it is file I/O, and every op handler needs the lock.
+            h = self._current_hold()
+            if h is not None:
+                self._while_held(h)
+                continue
+            if self._held_key is not None:
+                self._end_hold()
             with self.cond:
                 self._reap_old_jobs_locked()
                 self._fail_seed_gated_locked()
@@ -286,13 +349,19 @@ class Broker:
                     self._go_idle_locked()
                     if not self._non_terminal():
                         idle_for = time.time() - self._last_activity
-                        wait = max(1.0, IDLE_EXIT_S - idle_for)
+                        # Capped at HOLD_POLL_S: nothing wakes an idle broker
+                        # when `ciqkit hold` writes its file, and a pause that
+                        # began and ended inside one long idle wait was never
+                        # seen -- no forced reload after it, and a Stop never
+                        # closed the simulator (or did, minutes later, on an
+                        # unrelated wake-up). One stat per poll.
+                        wait = min(HOLD_POLL_S, max(1.0, IDLE_EXIT_S - idle_for))
                         self.cond.wait(timeout=self._capped_by_restore(wait))
                         if (not self._non_terminal()
                                 and time.time() - self._last_activity >= IDLE_EXIT_S):
                             self._stop = True
                     else:
-                        self.cond.wait(timeout=self._capped_by_restore(5.0))
+                        self.cond.wait(timeout=self._capped_by_restore(min(5.0, HOLD_POLL_S)))
                     continue
                 # leaselib is None where fcntl is missing: there is no lease to
                 # take, and without this guard the loop below spun forever.
@@ -305,6 +374,8 @@ class Broker:
                 # to see who was blocking them, or give up.
                 lease_error = self._go_busy()
                 with self.cond:
+                    # A hold is not a lease failure (_go_busy answers None for
+                    # it): the loop top sees the hold and parks the queue.
                     if lease_error:
                         # Every live job, not just this one: the broker was idle
                         # (that is when it lets go of the lease), so none of
@@ -353,8 +424,173 @@ class Broker:
                 self._last_job_id = job.id
                 self._rewind_locked(job)
                 chunk = job.chunks[job.chunk_ix]
+                self._chunk_running = True
             # Execute the chunk OUTSIDE the lock (may take seconds).
-            self._run_chunk(job, chunk)
+            try:
+                self._run_chunk(job, chunk)
+            finally:
+                with self.cond:
+                    self._chunk_running = False
+
+    # ── the user hold ─────────────────────────────────────────────────────────
+    def _current_hold(self):
+        """The active user hold, or None. Never raises, never under the lock.
+
+        One stat when there is no hold file. A hold that cannot be read at all
+        comes back from holdlib as an indefinite pause (fail safe for the person
+        at the keyboard); only an error outside the file itself lands here.
+        """
+        try:
+            if not os.path.exists(holdlib.path()):
+                return None
+            return holdlib.current()
+        except Exception:
+            log.exception("reading the user hold failed; treating it as not held")
+            return None
+
+    def _while_held(self, h) -> None:
+        """One scheduler round under a user hold: run nothing, keep the queue.
+
+        The lease is let go so the user (or their own script) can take the
+        simulator; jobs keep their place and their chunk_ix. The wait is
+        capped at HOLD_POLL_S because nothing tells us about a `ciqkit resume`,
+        and at the hold's own end so a timed pause lifts on time.
+        """
+        key = (h.since, h.mode)
+        if key != self._held_key:
+            self._enter_hold(h, key)
+            if self._stop:
+                return
+        with self.cond:
+            self._reap_old_jobs_locked()
+            self._fail_seed_gated_locked()
+            # Every round, not only the first: a job submitted during the hold
+            # starts its clock at SUBMIT and must not age behind the hold either.
+            for j in self._non_terminal():
+                j.freeze_aging()
+            self._go_idle_locked()
+            # The existing idle rule: no exit while any job is still live, and a
+            # live queue is exactly what a pause is keeping for later.
+            if (not self._non_terminal()
+                    and time.time() - self._last_activity >= IDLE_EXIT_S):
+                self._stop = True
+                return
+            wait = HOLD_POLL_S
+            left = h.resume_in_s()
+            if left is not None:
+                wait = min(wait, max(0.05, left))
+            self.cond.wait(timeout=self._capped_by_restore(wait))
+
+    def _enter_hold(self, h, key) -> None:
+        """The one-off work at the first boundary of a hold (keyed on since+mode,
+        so extending a timed pause does not redo it). Scheduler thread only,
+        nothing in flight: this is a chunk boundary."""
+        stop = h.mode == "stop"
+        reason = holdlib.describe(h)
+        log.info("user hold: %s", reason)
+        with self.cond:
+            self._held_key = key
+            # Treat the hold as a foreign push: the user may click around in the
+            # simulator, load their own app, or quit it, so no job may trust
+            # that the app it loaded is still up. Every resumed job with a
+            # screen chunk rewinds to its own LOAD through the normal path.
+            self._load_gen += 1
+            # ... and the session no longer vouches for any app either: a job
+            # that has not loaded yet (queued, or submitted during the hold)
+            # with an unforced LOAD would otherwise take the warm path on the
+            # stale `current` and run its gestures on whatever the user left.
+            self.session.current = None
+            for j in self._non_terminal():
+                if stop:
+                    j.error = reason
+                    j.error_code = proto.E_USER_STOPPED
+                    # _finish schedules the seed owner's restore, as a CANCEL does.
+                    self._finish(j, JobState.CANCELLED)
+                elif j.state == JobState.RUNNING:
+                    # Not running any more: it waits for the resume like the rest.
+                    j.state = JobState.PAUSED
+                    j.mark_waiting()
+            if not stop:
+                self._unseed_for_hold_locked()
+            restore = self._restore_pending
+            self.cond.notify_all()
+        if restore:
+            # Now, not after the usual backoff: the user is about to work in that
+            # tree. A failure keeps the flag (and the gate) raised and is retried
+            # by _restore_if_pending at the top of the following rounds.
+            self._restore_now()
+            if self._stop:
+                return
+        if stop and h.since >= self._born:
+            # Only a Stop this broker saw begin: a fresh broker meeting a Stop
+            # hours old must not kill the simulator the user is working in.
+            self._quit_for_stop()
+
+    def _unseed_for_hold_locked(self) -> None:
+        """Take a live seed out of the user's source for the length of a pause.
+
+        A job held between SEED and RESTORE would leave SEED_* patched in while
+        the user works, possibly in that very tree. So its patch is restored,
+        and the job rewinds to its own SEED chunk to apply it afresh on resume
+        -- never continuing past the SEED with an unpatched tree, which would
+        build the plain app and report it as the seeded one.
+
+        The owner is DISOWNED here, not merely rewound: until the restore has
+        really run, the patch is an unowned one (_seed_job_id None, the tree in
+        _seed_app_dir, _restore_pending up), and _blocked_by_seed holds back
+        every SEED and every build of that tree -- the former owner's re-SEED
+        included, which would otherwise try to seed over its own live patch if
+        the restore failed. _restore_now's _clear_seed_locked drops the gate
+        once the source is clean. Caller holds the lock.
+        """
+        sid = self._seed_job_id
+        if sid is None:
+            return
+        owner = self.jobs.get(sid)
+        if owner is None or owner.state in TERMINAL:
+            return      # its _finish already scheduled the restore
+        seed_ix = next((i for i in range(min(owner.chunk_ix, len(owner.chunks)) - 1, -1, -1)
+                        if owner.chunks[i].kind == ChunkKind.SEED), None)
+        if seed_ix is not None:
+            log.info("job %s: restoring its seed for the user hold; it re-seeds "
+                     "from chunk %d on resume", owner.id, seed_ix)
+            owner.chunk_ix = seed_ix
+            del owner.results[seed_ix:]     # the rewound chunks report again
+        self._job_load_gen.pop(owner.id, None)
+        self._seed_job_id = None
+        self._restore_pending = True
+        self._restore_next_at = 0.0
+
+    def _quit_for_stop(self) -> None:
+        """Stop mode closes the simulator (owner decision 2026-11-30: "I'm done
+        for today"). Bounded like every session call; a quit that will not
+        return is a worker stuck in the session, so the broker stops rather
+        than run anything beside it."""
+        box, t = self._in_worker(self.session.quit, ZOMBIE_GRACE_S)
+        if t.is_alive():
+            log.error("closing the simulator for a user stop is still running "
+                      "after %.0fs; stopping the broker", ZOMBIE_GRACE_S)
+            self._fail_live("closing the simulator for the user's stop did not "
+                            "finish, so the broker stopped")
+            return
+        if "e" in box:
+            e = box["e"]
+            if not isinstance(e, Exception):
+                raise e     # SystemExit & co. stay fatal on this thread
+            # The jobs are cancelled and the seed is out; a window left open is
+            # cosmetic, and the user is at the keyboard to close it.
+            log.warning("closing the simulator for a user stop failed: %s", e)
+
+    def _end_hold(self) -> None:
+        """The hold has lifted (resumed, or a timed pause ran out)."""
+        log.info("user hold lifted; resuming the queue")
+        with self.cond:
+            self._held_key = None
+            now = time.time()
+            for j in self._non_terminal():
+                j.thaw_aging(now)
+            self._last_activity = now
+            self.cond.notify_all()
 
     def _in_worker(self, fn, max_s: float):
         """Run one session call on a worker thread, bounded by ``max_s``.
@@ -382,6 +618,122 @@ class Broker:
         t.join(max_s)
         return box, t
 
+    # ── PEEK: a passive look at the screen ─────────────────────────────────────
+    def _serve_peek(self) -> None:
+        """Make the passive grab a PEEK asked for. Scheduler thread, at a
+        boundary only: the grab is a session call, so it runs on the bounded
+        worker like every other, and never beside a chunk.
+
+        Not counted as activity: a phone refreshing every 2 s must not keep an
+        otherwise idle broker (and its `sim` lease logic) alive forever.
+        """
+        with self.cond:
+            req = self._peek_req
+            if req is None or req.taken:
+                return
+            if time.time() - req.created > PEEK_WAIT_S:
+                # Every caller has already been answered from the cache.
+                self._peek_req = None
+                return
+            req.taken = True
+        box, t = self._in_worker(self._peek_grab, PEEK_MAX_S)
+        with self.cond:
+            if t.is_alive():
+                # Still inside the session: same rule as a wedged chunk worker.
+                # The loop reaps it before anything else touches the session
+                # (and waits instead of restarting the simulator under a hold).
+                self._zombie = t
+                req.result = proto.error_reply(
+                    proto.E_INTERNAL, f"the screen grab did not finish within {PEEK_MAX_S:.0f}s")
+            elif "e" in box:
+                log.warning("peek failed: %s", box["e"])
+                req.result = proto.error_reply(proto.E_INTERNAL, f"peek failed: {box['e']}")
+            else:
+                png, reason = box["r"]
+                if png is None:
+                    req.result = proto.error_reply(
+                        proto.E_NO_SIMULATOR, f"no simulator window to look at: {reason}",
+                        reason=reason)
+                else:
+                    self._peek_cache = {"png": png, "captured_at": time.time(),
+                                        "source": "live"}
+                    req.result = self._peek_cache
+            self._peek_req = None
+        req.done.set()
+
+    def _peek_grab(self):
+        """(PNG bytes | None, reason). On the worker thread."""
+        img, reason = self.session.peek()
+        return (None, reason) if img is None else (_png(img), "")
+
+    def _job_frame_locked(self):
+        """The session's own last frame, if newer than the cache, into the cache.
+
+        Read while a chunk runs: no grab, only the frame the chunk's own capture
+        left behind. Cropping and encoding are pure CV on an image already in
+        memory, so they may run here, on a server thread."""
+        lf = getattr(self.session, "last_frame", None)
+        cache = self._peek_cache
+        if not lf or (cache and lf[1] <= cache["captured_at"]):
+            return
+        try:
+            png = _png(self.session.peek_crop(lf[0]))
+        except Exception:
+            log.exception("encoding the session's last frame for a peek failed")
+            return
+        self._peek_cache = {"png": png, "captured_at": lf[1], "source": "job"}
+
+    def _running_brief_locked(self):
+        for j in self.jobs.values():
+            if j.state == JobState.RUNNING:
+                return {"id": j.id, "label": j.label, "app": j.app, "started": j.started}
+        return None
+
+    def _peek(self) -> dict:
+        """PEEK: never interrupts a chunk, never launches, focuses or clicks.
+
+        A fresh cached frame is answered at once. Otherwise, at a boundary or
+        idle (also under a user hold) the scheduler thread grabs once for every
+        PEEK waiting; during a chunk the answer is the newest of the session's
+        own last frame and the cache, marked ``stale`` with its age.
+        """
+        h = self._current_hold()    # outside the lock: file I/O
+        req = None
+        with self.cond:
+            cache = self._peek_cache
+            fresh = cache is not None and time.time() - cache["captured_at"] < PEEK_FRESH_S
+            if not fresh and not (self._chunk_running or self._zombie is not None
+                                  or self._stop):
+                req = self._peek_req
+                if req is None:
+                    req = self._peek_req = _PeekRequest()
+                    self.cond.notify_all()
+        if req is not None:
+            req.done.wait(PEEK_WAIT_S)
+            r = req.result
+            if r is not None and r.get("ok") is False:
+                return {**r, "hold": h.to_dict() if h is not None else None}
+        with self.cond:
+            if req is not None and req.result is not None:
+                entry, source = req.result, "live"
+            else:
+                if not fresh:
+                    self._job_frame_locked()
+                entry = self._peek_cache
+                if entry is None:
+                    return proto.error_reply(
+                        proto.E_NO_FRAME, "a job is driving the simulator and no frame "
+                        "has been captured yet; retry shortly",
+                        running_job=self._running_brief_locked(),
+                        hold=h.to_dict() if h is not None else None)
+                source = "job" if entry["source"] == "job" else "cache"
+            running = self._running_brief_locked()
+        age = max(0.0, time.time() - entry["captured_at"])
+        return {"ok": True, "png_b64": base64.b64encode(entry["png"]).decode("ascii"),
+                "captured_at": entry["captured_at"], "age_s": round(age, 2),
+                "stale": age >= PEEK_FRESH_S, "source": source,
+                "running_job": running, "hold": h.to_dict() if h is not None else None}
+
     def _run_chunk(self, job: Job, chunk: Chunk):
         box, t = self._in_worker(lambda: self._dispatch(job, chunk), chunk.max_s)
         # One reading of the worker's liveness for every decision below. Read
@@ -389,6 +741,19 @@ class Broker:
         # the live owner and had its restore scheduled -- the next loop round
         # then restored the patch out from under the job that still needs it.
         alive = t.is_alive()
+        # A chunk the user's hold interrupted is not a failure. The gesture and
+        # lease layers raise SimulatorHeld, possibly wrapped in a SimError; but a
+        # session step may also have swallowed it and failed on what it saw
+        # next (the screen did not change, the window went away). So any error
+        # while a hold is active counts as the hold's doing. Read here, outside
+        # the lock: it is file I/O.
+        held = None
+        if not alive and "e" in box:
+            held = _held_cause(box["e"]) or self._current_hold()
+        elif alive:
+            # Out of time under a hold that began mid-chunk: the verify polls
+            # that used to run to the end of max_s were the hold's doing.
+            held = self._current_hold()
         with self.cond:
             self._last_activity = time.time()
             if chunk.kind in (ChunkKind.LOAD, ChunkKind.TEST_BATCH):
@@ -418,7 +783,16 @@ class Broker:
                 self._zombie = t
                 # Its restore, if it owns a seed, is only scheduled (_finish):
                 # the loop reaps this worker before it drains the flag.
-                self._fail(job, f"chunk '{chunk.kind}' exceeded max_s={chunk.max_s}s")
+                if held is not None and job.state not in TERMINAL:
+                    # Not the chunk's fault: kept, and run again after the resume.
+                    log.info("job %s: chunk %d (%s) timed out under the user hold; "
+                             "kept", job.id, job.chunk_ix, chunk.kind)
+                    job.state = JobState.PAUSED
+                    job.mark_waiting()
+                    self._load_gen += 1
+                    self.session.current = None
+                else:
+                    self._fail(job, f"chunk '{chunk.kind}' exceeded max_s={chunk.max_s}s")
                 self.cond.notify_all()
                 return
             if job.state in TERMINAL:
@@ -427,6 +801,22 @@ class Broker:
                 # its result is discarded and the job stops here, keeping the
                 # state the cancel gave it.
                 self._finish(job, job.state)
+                self.cond.notify_all()
+                return
+            if held is not None:
+                # Back to waiting, chunk_ix unchanged: the chunk runs again after
+                # the resume. The bump makes it -- and every other job -- rewind
+                # to its own LOAD first, since the user had the simulator and a
+                # half-done gesture left it who knows where.
+                log.info("job %s: chunk %d (%s) interrupted by the user hold",
+                         job.id, job.chunk_ix, chunk.kind)
+                job.state = JobState.PAUSED
+                job.mark_waiting()
+                self._load_gen += 1
+                # What the interrupted chunk left on the simulator is not
+                # anyone's app; a not-yet-loaded job's unforced LOAD must push
+                # rather than take the session's warm path on a stale `current`.
+                self.session.current = None
                 self.cond.notify_all()
                 return
             if "e" in box:
@@ -823,6 +1213,20 @@ class Broker:
         self._zombie = None
         if not t.is_alive():
             return
+        if self._current_hold() is not None:
+            # Killing the simulator under the person who holds it is not ours
+            # to do. The worker's next gesture or capture raises SimulatorHeld;
+            # wait for that, bounded below like any other zombie.
+            log.warning("a chunk timed out under a user hold and its worker is "
+                        "still running; waiting for it instead of restarting "
+                        "the simulator")
+        else:
+            self._restart_for_zombie(t)
+            if self._stop:
+                return
+        self._join_zombie(t)
+
+    def _restart_for_zombie(self, t) -> None:
         log.warning("a chunk timed out and its worker is still running; "
                     "restarting the simulator to unblock it")
         # On a worker of its own, bounded like every other session call: a
@@ -848,6 +1252,8 @@ class Broker:
                 raise rbox["e"]
             log.error("restart while reaping a timed-out worker failed\n%s",
                       rbox.get("tb", ""))
+
+    def _join_zombie(self, t) -> None:
         deadline = time.time() + ZOMBIE_GRACE_S
         while t.is_alive() and time.time() < deadline:
             t.join(1.0)
@@ -910,6 +1316,10 @@ class Broker:
         if self._sim_lease_cm is not None or leaselib is None:
             return None
         try:
+            # Checked before the lease, though the loop top already did: the
+            # acquire below may block for minutes, and a hold set just now must
+            # not be answered with a lease failure.
+            holdlib.check()
             # should_stop: a SHUTDOWN arriving mid-wait must not have to sit
             # out the rest of the timeout.
             cm = leaselib.lease("sim", timeout=SIM_LEASE_TIMEOUT_S,
@@ -920,6 +1330,20 @@ class Broker:
             return None
         except Exception as e:  # noqa: BLE001 -- LeaseTimeout and friends
             self._sim_lease_cm = None
+            if isinstance(e, holdlib.SimulatorHeld):
+                # The user holds the simulator (leases.LeaseHeld is one too).
+                # Failing the queue here is the very bug the hold exists to
+                # avoid: the loop top parks it instead, keeping every job.
+                log.info("not taking the 'sim' lease: %s", e)
+                return None
+            if self._current_hold() is not None:
+                # The hold was set while the acquire waited (the user's own
+                # script has the lease, and `ciqkit hold` came after we queued).
+                # The timeout is then the hold's doing, not a lease failure:
+                # park the queue instead of failing every job in it.
+                log.info("not taking the 'sim' lease (%s): a user hold began "
+                         "while waiting for it", e)
+                return None
             holder = ""
             try:
                 # status() is best-effort sidecar data: a list of every held
@@ -997,6 +1421,8 @@ class Broker:
                     "version": ciqkit.__version__,
                     "install": os.path.dirname(os.path.abspath(ciqkit.__file__)),
                     "as_app": os.environ.get("CIQKIT_APP") == "1"}
+        if op == Op.PEEK:
+            return self._peek()
         if op == Op.PREFLIGHT:
             # Answered here and not by the caller: macOS decides per responsible
             # process, and that is the broker's, not the asking terminal's.
@@ -1010,6 +1436,13 @@ class Broker:
             if errs:
                 return proto.error_reply(proto.E_INVALID,
                                          "invalid job: " + "; ".join(errs))
+            h = self._current_hold()    # outside the lock: file I/O
+            if h is not None and h.mode == "stop":
+                # Stop means "drop it all": a job queued now would only sit
+                # until the user starts again, which they did not ask for. A
+                # pause, by contrast, keeps work -- new work included.
+                return proto.error_reply(proto.E_USER_STOPPED, holdlib.describe(h),
+                                         hold=h.to_dict())
             with self.cond:
                 if self._stop:
                     # Told to stop, but the accept loop can still take
@@ -1032,6 +1465,8 @@ class Broker:
                 job.waiting_since = None
                 job.waited_total = 0.0
                 job.mark_waiting()
+                if h is not None:
+                    job.freeze_aging()      # queued behind a pause: no aging
                 self.jobs[job.id] = job
                 self._last_activity = time.time()
                 self.cond.notify_all()
@@ -1042,10 +1477,24 @@ class Broker:
             if (isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float))
                     or not math.isfinite(timeout_s)):
                 return _bad("wait timeout_s must be a finite number")
-            return self._wait(req["job_id"], float(timeout_s))
+            on_hold = req.get("on_hold", "block")
+            if on_hold not in ("block", "return"):
+                return _bad('wait on_hold must be "block" or "return"')
+            held_poll_s = req.get("held_poll_s", HELD_POLL_DEFAULT_S)
+            if (isinstance(held_poll_s, bool) or not isinstance(held_poll_s, (int, float))
+                    or not math.isfinite(held_poll_s)):
+                return _bad("wait held_poll_s must be a finite number")
+            # Clamped, not refused: a tiny value would spin the client, a huge
+            # one outlast its socket read timeout -- either is the client's
+            # tuning, not a malformed request.
+            held_poll_s = min(HELD_POLL_MAX_S, max(HELD_POLL_MIN_S, float(held_poll_s)))
+            return self._wait(req["job_id"], float(timeout_s),
+                              on_hold=on_hold, held_poll_s=held_poll_s)
         if op == Op.STATUS:
+            h = self._current_hold()    # outside the lock: file I/O
             with self.lock:
-                jobs = [self._job_brief(j) for j in self.jobs.values()]
+                jobs = [self._job_brief(j, held=h is not None)
+                        for j in self.jobs.values()]
                 cur = self._last_job_id
             # Read once: the scheduler thread reassigns session.current without
             # our lock (a restart sets it to None), so testing it and then
@@ -1053,7 +1502,9 @@ class Broker:
             # status call into "'NoneType' object is not iterable".
             loaded = self.session.current
             return {"ok": True, "jobs": jobs, "current": cur,
-                    "loaded": list(loaded) if loaded else None}
+                    "loaded": list(loaded) if loaded else None,
+                    "broker_uptime_s": round(time.time() - _START, 1),
+                    "hold": h.to_dict() if h is not None else None}
         if op == Op.BUMP:
             with self.cond:
                 j = self.jobs.get(req["job_id"])
@@ -1094,10 +1545,34 @@ class Broker:
             return {"ok": True}
         return proto.error_reply(proto.E_BAD_REQUEST, f"unknown op {op}")
 
-    def _wait(self, job_id: str, timeout_s: float) -> dict:
-        deadline = time.time() + timeout_s
-        with self.cond:
-            while True:
+    def _wait(self, job_id: str, timeout_s: float, *, on_hold: str = "block",
+              held_poll_s: float = HELD_POLL_DEFAULT_S) -> dict:
+        """Wait for ``job_id`` to finish.
+
+        Under a user hold the job cannot progress, so time spent held is not
+        charged to ``timeout_s`` (a WAIT that timed out across a lunch-break
+        pause would be a lie about the job). ``on_hold="return"`` answers E_HELD
+        at once; ``"block"`` keeps waiting, but answers E_HELD after
+        ``held_poll_s`` of continuous hold so the client can show progress and
+        re-issue WAIT on the same id. The hold is read each round OUTSIDE the
+        lock (file I/O); a round is at most 2 s, so the charge is that exact.
+        """
+        budget = timeout_s
+        last = time.monotonic()
+        prev_held = False
+        held_since = None       # monotonic start of the current hold spell
+        while True:
+            h = self._current_hold()
+            now = time.monotonic()
+            if not prev_held:
+                budget -= now - last
+            last = now
+            prev_held = h is not None
+            if h is None:
+                held_since = None
+            elif held_since is None:
+                held_since = now
+            with self.cond:
                 j = self.jobs.get(job_id)
                 if j is None:
                     return proto.error_reply(proto.E_NO_SUCH_JOB, "no such job")
@@ -1115,32 +1590,74 @@ class Broker:
                         # nobody should act on unverified.
                         reply = {"ok": j.state == JobState.DONE and not owns_patch,
                                  "job": self._job_full(j)}
+                        if j.error_code == proto.E_USER_STOPPED:
+                            # Cancelled by the user's Stop: a coded error, so a
+                            # front-end says "stopped by you", not "failed".
+                            reply["error"] = j.error
+                            reply["code"] = proto.E_USER_STOPPED
                         if owns_patch:
                             reply["error"] = (
                                 "this job's seed patch is still in the source: "
                                 f"{self._restore_abandoned or self._restore_error or 'restore pending'}")
                         return reply
-                remaining = deadline - time.time()
-                if remaining <= 0:
+                    # A finished seed owner waiting on its restore: no hold
+                    # answer for a job that is already over.
+                elif h is not None:
+                    spell = now - held_since
+                    if on_hold == "return" or spell >= held_poll_s:
+                        return proto.error_reply(proto.E_HELD, holdlib.describe(h),
+                                                 job=self._job_full(j, held=True),
+                                                 hold=h.to_dict())
+                    self.cond.wait(timeout=max(0.01, min(2.0, held_poll_s - spell)))
+                    continue
+                if budget <= 0:
                     return proto.error_reply(proto.E_WAIT_TIMEOUT, "wait timeout",
                                              job=self._job_full(j))
-                self.cond.wait(timeout=min(remaining, 2.0))
+                self.cond.wait(timeout=min(budget, 2.0))
 
-    def _job_brief(self, j: Job) -> dict:
+    def _job_brief(self, j: Job, held: bool = False) -> dict:
+        """``held``: a user hold is active. A held job keeps its state (queued,
+        paused) and gets this flag instead of a new state, so older clients that
+        switch on ``state`` do not break; only a live job is held."""
         now = time.time()
+        # Timing for a viewer: epoch seconds, and how long it has run (to its
+        # finish once it has one) -- None until its first chunk starts.
+        running_s = (None if j.started is None
+                     else round(max(0.0, (j.finished or now) - j.started), 1))
         return {"id": j.id, "app": j.app, "label": j.label, "state": j.state,
                 "priority": j.priority, "eff": round(j.effective_priority(now), 1),
                 "chunk": j.chunk_ix, "chunks": len(j.chunks),
-                "eta_s": round(j.expected_total_s(), 1), "owner": j.owner}
+                "eta_s": round(j.expected_total_s(), 1), "owner": j.owner,
+                "held": bool(held) and j.state not in TERMINAL,
+                "created": j.created, "started": j.started, "running_s": running_s}
 
-    def _job_full(self, j: Job) -> dict:
-        d = self._job_brief(j)
+    def _job_full(self, j: Job, held: bool = False) -> dict:
+        d = self._job_brief(j, held=held)
         d.update({"results": j.results, "error": j.error, "warnings": j.warnings,
-                  "started": j.started, "finished": j.finished})
+                  "started": j.started, "finished": j.finished,
+                  "error_code": j.error_code})
         return d
 
 
 _START = time.time()
+
+
+def _png(img) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _held_cause(e: BaseException | None):
+    """The SimulatorHeld ``e`` is, or was raised from (the session wraps errors
+    in SimError ``from exc``); None if it is none of those."""
+    seen = set()
+    while e is not None and id(e) not in seen:
+        if isinstance(e, holdlib.SimulatorHeld):
+            return e
+        seen.add(id(e))
+        e = e.__cause__ or e.__context__
+    return None
 
 
 def _given(args: dict, *names: str) -> dict:

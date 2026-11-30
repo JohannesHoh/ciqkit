@@ -110,6 +110,11 @@ class OpFailed(Exception):
     pass
 
 
+class SimHeld(Exception):
+    """The user holds (or stopped) the simulator: the op did not run, which is
+    not a failure and must not land in the committed log as one."""
+
+
 class Smoke:
     def __init__(self, device: str):
         from ciqkit.build import prg_name
@@ -127,6 +132,17 @@ class Smoke:
                             owner=os.environ.get("CIQKIT_SESSION_LABEL", "sim-smoke"))
         r = self.c.submit_wait(job)
         j = r.get("job") or {}
+        from ciqkit.sim.protocol import E_HELD, E_USER_STOPPED, error_code
+        code = error_code(r)
+        if code in (E_HELD, E_USER_STOPPED):
+            if code == E_HELD:
+                # submit_wait leaves a held job queued; it would run unattended
+                # after the resume, beside the next smoke run.
+                try:
+                    self.c.cancel(job.id)
+                except Exception:  # noqa: BLE001
+                    pass  # already gone: nothing left to cancel
+            raise SimHeld(str(r.get("error") or "the simulator is held by the user"))
         if not r.get("ok"):
             raise OpFailed(f"job {j.get('state', '?')}: "
                            f"{j.get('error') or r.get('error') or 'no reason given'}")
@@ -356,7 +372,7 @@ def main(argv=None) -> int:
 
     failed = 0
     load_failed = None
-    for op in ops:
+    for i, op in enumerate(ops):
         ok, detail = False, ""
         why = skip_reason(op, plat)
         if why:
@@ -369,6 +385,15 @@ def main(argv=None) -> int:
             try:
                 detail = globals()["op_" + op](smoke)
                 ok = True
+            except SimHeld as exc:
+                # Stop the run: no more jobs piling up behind the hold, and no
+                # FAIL row in the log the project commits for something the
+                # user did. Re-run when they are done.
+                rest = ", ".join(ops[i:])
+                print(f"HELD  {op}: {exc}\nnot run: held -- {rest}\n"
+                      "no rows written for them; re-run when the user is done "
+                      "(do not run `ciqkit resume`)", file=sys.stderr, flush=True)
+                return 75
             except OpFailed as exc:
                 detail = str(exc)
             except Exception as exc:   # a crashed op is a finding, not a crashed run
