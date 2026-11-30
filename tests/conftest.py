@@ -78,3 +78,6 @@ def no_real_screen_recording_check(monkeypatch):
     Tests of the check itself patch it again."""
     from ciqkit.capture import screenshot_utils as su
     monkeypatch.setattr(su, "_screen_recording_allowed", lambda: None)
+    # doctor asks the same of macOS (without ciqkit.app); "cannot say".
+    from ciqkit import doctor
+    monkeypatch.setattr(doctor, "_own_permissions", lambda: {})

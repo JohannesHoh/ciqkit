@@ -33,8 +33,9 @@ place you stall.
    * install ciqkit **from the wheel**, not from PyPI and not editable:
      `pipx install "/path/ciqkit-0.1.0-py3-none-any.whl[sim,ocr]"` (or a
      venv plus `pip install "/path/…whl[sim,ocr]"`);
-   * grant **Accessibility** (the terminal app and `/usr/bin/osascript`) and
-     **Screen Recording** to the terminal, then quit and reopen it;
+   * `ciqkit mac-app install` and `ciqkit mac-app request`, switch on ciqkit
+     under **Accessibility** and **Screen Recording**, and `ciqkit mac-app
+     status` says both allowed (as a newcomer would, from the tutorial);
    * `ciqkit keygen`, then `ciqkit doctor` (must exit 0).
 3. Tutorial 02–05 end to end, with the simulator:
    * 02: get the example (clone, or `ciqkit new tictactoe --template

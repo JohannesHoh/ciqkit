@@ -21,7 +21,11 @@ simulator yourself with `monkeydo`, `connectiq` or screen-capture tools.
   `ciqkit doctor --project .`). It reports SDK, installed devices, developer
   key, build route and test discoverability, and never starts the broker. Fix
   `fail` rows before anything else; macOS needs Screen Recording and
-  Accessibility granted to the broker.
+  Accessibility granted to the broker. The lasting way is ciqkit.app: ask the
+  developer to run `ciqkit mac-app install` and `ciqkit mac-app request` and
+  switch ciqkit on in System Settings (only a person can); `ciqkit mac-app
+  status` confirms, `ciqkit mac-app reset` fixes a switch that is on but not
+  taking.
 * No `ciqkit.toml` yet: `ciqkit init` shows what it would add; it writes only
   with `--write`. Ask the developer before running that.
 

@@ -90,11 +90,11 @@ tool is the better pick:
 * **The Connect IQ SDK**, installed yourself via Garmin's
   [SDK Manager](https://developer.garmin.com/connect-iq/sdk/). ciqkit ships no
   Garmin files and cannot install it for you.
-* **macOS:** Accessibility permission for the terminal you run from, and for
-  `/usr/bin/osascript`. Without it, window control silently fails and looks
-  exactly like "the simulator did not start". `ciqkit doctor` tells you.
-  The terminal also needs **Screen Recording**, because captures are screen grabs.
-  `ciqkit mac-app install` lists ciqkit itself there instead ([install guide](docs/install.md)).
+* **macOS:** Accessibility and Screen Recording permission. Run
+  `ciqkit mac-app install` and `ciqkit mac-app request`, switch on **ciqkit** in
+  both lists, and `ciqkit mac-app status` confirms it. Without them window control
+  silently fails and looks exactly like "the simulator did not start";
+  `ciqkit doctor` tells you ([install guide](docs/install.md#3-macos-permissions)).
 * **Windows:** Java on `PATH` (the SDK's own tools need it), and
   [Git for Windows](https://git-scm.com/download/win) if your build command is
   a shell script (such as a project's `scripts/build.sh`). ciqkit runs it with
