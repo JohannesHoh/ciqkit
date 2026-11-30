@@ -319,6 +319,14 @@ class SimSession:
             # playback is set up (fit_panel.prime_fit_source). Best effort --
             # fit_playback after the load is what verifies.
             pr = su.prime_fit_source(self._prime_fit)
+            if pr.get("locked"):
+                # The app still on the sim (often the last run's, with its FIT
+                # still playing) holds the activity timer. A fresh simulator
+                # runs no app, so the panel is free there.
+                log.info("FIT panel locked by the running app; restarting the simulator")
+                self.restart()
+                self.ensure(project or ".")
+                pr = su.prime_fit_source(self._prime_fit)
             if not pr.get("ok"):
                 log.info("FIT prime before push failed: %s", pr.get("reason"))
         self._loading_device = device
@@ -1734,6 +1742,11 @@ class SimSession:
         it will never run.
         """
         _hold.check()   # before anything touches the window
+        # A relaunch resets Settings > Connection Type > BLE to "Connected". With
+        # no ADB behind it, the app's first phone call raises the "no data
+        # connection" system alert, which freezes the simulator (a FIT clock
+        # stuck at 0, 2026-11-30). Put back whatever the caller had set.
+        phone = _safe(su.read_phone_connection)
         try:
             su._restart_simulator()
         except su.SimulatorLaunchError as exc:
@@ -1744,6 +1757,8 @@ class SimSession:
             raise SimError("restarting the simulator failed (timeout)") from exc
         self.current = None
         self._rebind()
+        if phone == "Not Connected":
+            _safe(su.set_phone_connection, False)
         return {"ok": True}
 
     def quit(self) -> dict:

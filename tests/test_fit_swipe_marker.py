@@ -130,9 +130,32 @@ def test_a_locked_panel_says_why(monkeypatch, tmp_path):
 
 def test_prime_loads_without_playing_and_closes_the_panel(monkeypatch, tmp_path):
     p = str(tmp_path / "a.fit")
-    path, calls = _drive(monkeypatch, tmp_path, ["SRC=Data Simulation\n", _state(p, 0), "OK"])
-    assert su.prime_fit_source(path)["ok"]
+    path, calls = _drive(monkeypatch, tmp_path, [_state(p, 9), _state(p, 0), "OK"])
+    assert su.prime_fit_source(path)["ok"]                # reloads even the same file
     assert calls == ["state", "state", "close"]           # never "play"
+
+
+def test_prime_reports_a_locked_panel(monkeypatch, tmp_path):
+    path, _ = _drive(monkeypatch, tmp_path, ["SRC=Data Simulation\n"], load=sw.FIT_LOCKED)
+    r = su.prime_fit_source(path)
+    assert not r["ok"] and r["locked"]
+
+
+def test_a_locked_prime_restarts_the_simulator_and_primes_again(monkeypatch):
+    s = SimSession.__new__(SimSession)
+    s.current = None
+    s.sdk = None
+    s._prime_fit = "/r/a.fit"
+    order = []
+    monkeypatch.setattr(su, "init", lambda *a: None)
+    monkeypatch.setattr(SimSession, "ensure", lambda self, p=".": order.append("ensure"))
+    monkeypatch.setattr(SimSession, "restart", lambda self: order.append("restart"))
+    answers = iter([{"ok": False, "locked": True}, {"ok": True}])
+    monkeypatch.setattr(su, "prime_fit_source", lambda p: order.append("prime") or next(answers))
+    monkeypatch.setattr(SimSession, "_cold_load", lambda self, *a: order.append("push") or {"ok": True})
+    monkeypatch.setattr("ciqkit.sim.session._check_prg", lambda p: None)
+    s._load("app", "/p/bin/x.prg", "venu3s", "/p", True, 1, None, "fresh")
+    assert order == ["ensure", "prime", "restart", "ensure", "prime", "push"]
 
 
 def test_load_primes_the_fit_before_the_push(monkeypatch):
@@ -532,3 +555,19 @@ def test_stage_fit_for_panel_moves_temp_files_only(tmp_path):
     os.unlink(f.name)
     home = os.path.expanduser("~/x.fit")
     assert su.stage_fit_for_panel(home, str(stage)) == home
+
+
+def test_a_restart_keeps_a_disconnected_phone(monkeypatch):
+    """A relaunch resets BLE to Connected; with no ADB the app's first phone
+    call then raises a system alert that freezes the simulator."""
+    s = SimSession.__new__(SimSession)
+    set_to = []
+    monkeypatch.setattr(su, "read_phone_connection", lambda: "Not Connected")
+    monkeypatch.setattr(su, "_restart_simulator", lambda: None)
+    monkeypatch.setattr(su, "set_phone_connection", lambda st: set_to.append(st) or {"ok": True})
+    monkeypatch.setattr(SimSession, "_rebind", lambda self: None)
+    assert s.restart()["ok"] and set_to == [False]
+    set_to.clear()
+    monkeypatch.setattr(su, "read_phone_connection", lambda: "Connected")
+    s.restart()
+    assert set_to == []

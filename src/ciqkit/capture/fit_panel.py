@@ -117,12 +117,13 @@ def stage_fit_for_panel(path: str, stage_dir: str = None) -> str:
     return dst
 
 
-def _load_fit_file(path: str) -> dict:
+def _load_fit_file(path: str, reload: bool = False) -> dict:
     """Pick the FIT/GPX source and load ``path`` (already staged) unless the
-    panel already shows it; verified by the panel naming the file. Does not
-    press play. Returns the panel state, or {error}."""
+    panel already shows it (``reload`` loads it anyway, which also resets a
+    playing file); verified by the panel naming the file. Does not press play.
+    Returns the panel state, or {error}."""
     st = _su()._fit_osascript(_sw.FIT_STATE_SCRIPT, "state")
-    if not st.get("error") and st.get("file") == path:
+    if not reload and not st.get("error") and st.get("file") == path:
         return st
     r = _su().subprocess.run(["osascript", "-e", _sw.FIT_LOAD_SCRIPT, "--", path],
                              capture_output=True, text=True, timeout=60)
@@ -141,17 +142,20 @@ def prime_fit_source(path: str) -> dict:
     close the panel. Run before the app is pushed: with a loaded-but-stopped
     FIT the sim feeds no heart rate, so an app cannot start its session (and
     lock the panel, see simwindows.FIT_LOCKED) before playback is set up.
-    Returns {ok, reason?}. macOS only; best effort."""
+    The file is always reloaded: one left playing by the last run would feed
+    the next app a heart rate before its playback is set up.
+    Returns {ok, reason?, locked?}. macOS only; best effort."""
     path = os.path.abspath(os.path.expanduser(path))
     if not _su().IS_MAC or not os.path.isfile(path):
         return {"ok": False, "reason": "macOS only / no such file"}
     path = _su().stage_fit_for_panel(path)
     try:
-        st = _load_fit_file(path)
+        st = _load_fit_file(path, reload=True)
     except _su().subprocess.TimeoutExpired:
         return {"ok": False, "reason": "System Events did not answer"}
     if st.get("error"):
-        return {"ok": False, "reason": st["error"]}
+        return {"ok": False, "reason": st["error"],
+                "locked": "activity timer is running" in st["error"]}
     _su()._fit_osascript(_sw.FIT_STATE_SCRIPT, "close")
     return {"ok": True}
 
