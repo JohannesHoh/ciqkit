@@ -18,6 +18,11 @@ has, install from a clone (`pip install -e ".[sim]"`).
 
 ### Added
 
+* The control panel, `ciqkit panel` (extra `panel`): a menu-bar icon on macOS, a tray
+  icon on Windows, that the broker starts by itself (`CIQKIT_PANEL=0` turns that off).
+  It shows what runs and for how long, and has Pause 5 / 15 / 60 minutes, Pause for or
+  until..., Pause until I resume, Add 5 minutes, Stop simulator and Resume. It writes
+  the same hold as `ciqkit hold`, and leaves when the broker is gone unless a hold is on.
 * The user hold: `ciqkit hold 10m | --until HH:MM | --indefinite | --extend 15m |
   --stop`, `ciqkit hold status`, `ciqkit resume`. The broker stops at the next chunk
   boundary and keeps the queue; Stop cancels jobs with `user_stopped` and closes the

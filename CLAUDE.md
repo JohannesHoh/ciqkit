@@ -103,6 +103,9 @@ cli.py  ──►  sim/client.py ──sim/transport.py (JSON lines)──►  s
 * **`hold.py`** — the user hold (`ciqkit hold` / `resume`): a JSON file in the runtime
   dir. Stdlib-only and outside `sim/`, like `sdk.py`, because the broker, `leases.py`
   and the capture layer all read it.
+* **`panel.py`** — `ciqkit panel`, the menu-bar/tray front-end to the hold (pystray, the
+  `panel` extra). It only writes the hold file and reads STATUS without autospawning;
+  the broker spawns it at start. Its logic is pure and tested; only `run()` touches a GUI.
 * **`_compat.py` / `_winapi.py`** — every primitive POSIX and Windows spell
   differently lives here: pid liveness (**never `os.kill(pid, 0)`** — on
   Windows 0 is CTRL_C_EVENT: dead pids read alive and the caller gets Ctrl+C),
@@ -216,7 +219,7 @@ the working tree is CRLF; git normalises on commit.
 · `CIQKIT_APP_SIGN=adhoc` (tests) · `CIQKIT_BASH` · `CIQKIT_OCR_LANG` · `CIQSIM_TRANSPORT`
 · `CIQSIM_SOCK` · `CIQSIM_IDLE_EXIT_S` (600) · `CIQSIM_SIM_LEASE_TIMEOUT_S` ·
 `CIQSIM_ZOMBIE_GRACE_S` (60) · `CIQSIM_JOB_RETENTION_S` (900) · `CIQSIM_SHUTDOWN_GRACE_S` (20) ·
-`CIQKIT_SESSION_LABEL` · `CIQKIT_ON_HOLD` (`auto`|`wait`|`fail`, default `auto`: how CLI job commands treat a user hold) · `CIQKIT_LOG_LEVEL` (`DEBUG` adds per-frame face-detector
+`CIQKIT_SESSION_LABEL` · `CIQKIT_ON_HOLD` (`auto`|`wait`|`fail`, default `auto`: how CLI job commands treat a user hold) · `CIQKIT_PANEL` (`0` stops the broker starting the menu-bar/tray panel) · `CIQKIT_LOG_LEVEL` (`DEBUG` adds per-frame face-detector
 reasoning — first thing to enable when a screenshot comes out wrong) ·
 `XDG_RUNTIME_DIR`.
 

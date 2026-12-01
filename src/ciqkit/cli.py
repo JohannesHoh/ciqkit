@@ -21,6 +21,7 @@ commands:
   lease        run a command while holding a machine-wide resource lease
   hold         tell ciqkit you are using the computer: pause or stop the simulator
   resume       lift a hold
+  panel        menu-bar / tray control panel: see what ciqkit does, pause, stop
   new          create a new Connect IQ project from a template
   init         wire an existing project up for ciqkit (dry run unless --write)
   keygen       create the developer key used by the built-in build
@@ -43,6 +44,7 @@ _COMMANDS = {
     "lease": ("ciqkit.lease_cli", None),
     "hold": ("ciqkit.hold_cli", None),
     "resume": ("ciqkit.hold_cli", None),
+    "panel": ("ciqkit.panel", None),
     "keygen": ("ciqkit.keygen_cli", None),
     "new": ("ciqkit.new_cli", None),
     "init": ("ciqkit.init_cli", None),

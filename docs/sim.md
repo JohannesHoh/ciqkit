@@ -456,6 +456,28 @@ ciqkit resume                    # lift a hold (only the person does this)
   machine-wide `sim` lease, and the gesture and capture layer. `ciqkit doctor`
   shows an active hold.
 
+### The control panel
+
+`pip install "ciqkit[panel]"` adds a menu-bar icon (macOS) or tray icon (Windows)
+with the same controls, for when no terminal is at hand. The broker starts it
+when it starts (`CIQKIT_PANEL=0` turns that off); `ciqkit panel` starts it by
+hand.
+
+* **The icon**: a watch outline in the colour of the icons beside it, with a
+  state badge: green dot while a job runs, amber pause bars while paused, red
+  square while stopped, no badge while idle, faded when no broker runs. On
+  macOS a label beside it reads `ciq`, `ciq 14m` during a timed pause, `ciq
+  paused` or `ciq stopped`.
+* **The menu**: what runs and for how long, how many jobs wait, how long the
+  broker and the simulator have been up; then Pause 5 minutes / 15 minutes /
+  1 hour, *Pause for or until...* (type `20m`, `45` minutes or `14:30`), Pause
+  until I resume, Add 5 minutes, Stop simulator, Resume, Hide panel.
+* It only writes the hold file, so it, `ciqkit hold` and any other viewer
+  always agree. Stop with no broker running closes the simulator itself.
+* Started by the broker, it leaves a minute after the broker is gone, but
+  never while a hold is on: a paused simulator keeps its Resume button.
+  Started by hand, it stays until *Hide panel*. One panel per user.
+
 ### What callers see
 
 | Caller | During a hold |

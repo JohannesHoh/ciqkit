@@ -2021,6 +2021,15 @@ def serve(sock_path: str | None = None):
     srv = listener.sock
     srv.settimeout(1.0)
     print(f"[ciqsimd] listening on {sock_path} (pid {os.getpid()})", file=sys.stderr)
+    # The control panel (menu bar / tray), when its extra is installed: the
+    # person's way to pause or stop us without a terminal. Its own singleton
+    # lock makes a second one leave; failing to start it must never stop us.
+    try:
+        from .. import panel
+        if panel.spawn(auto=True):
+            log.info("started the control panel")
+    except Exception as exc:
+        log.warning("control panel not started: %s", exc)
 
     try:
         while not broker._stop:

@@ -79,6 +79,7 @@ tool is the better pick:
 | `ciqkit shot-score` | Scores a screenshot 0–100 — catches blurred grabs, wrong sizes, and the flat blue "app had not loaded yet" capture. |
 | `ciqkit icon` | Composites a BETA ribbon onto a launcher icon; fails a build if the icon is byte-identical to another project's. |
 | `ciqkit storage` | Journal, reset and replay the simulator's per-app storage: every run starts from a declared state (fresh by default), and a crash pins the storage it booted on next to its screenshots. Storage follows the app UUID, not the PRG name. |
+| `ciqkit hold` / `ciqkit panel` | Take the computer back: pause (5 min, until a time, until you resume) or stop the simulator; every script and agent waits or exits 75 instead of failing. `panel` is the same as a menu-bar / tray icon. |
 | `ciqkit lease` | Run any command while holding a machine-wide named lock, so your own scripts serialise on the simulator too. |
 | `tools/sdk-mcp` | An MCP server that answers Connect IQ API questions from the SDK docs **installed on your own machine**. |
 

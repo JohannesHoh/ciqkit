@@ -38,6 +38,8 @@ def private_runtime_dir(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("CIQKIT_APP_SIGN", "adhoc")
     monkeypatch.setenv("CIQKIT_SIGNING_DIR", str(base / "signing"))
     monkeypatch.delenv("CIQKIT_APP", raising=False)
+    # ...nor put a control panel in their menu bar.
+    monkeypatch.setenv("CIQKIT_PANEL", "0")
     monkeypatch.setenv("CIQKIT_SIM_APPS_DIR", str(base / "sim-apps"))
 
 
