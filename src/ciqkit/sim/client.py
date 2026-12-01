@@ -1096,16 +1096,20 @@ def _peek_cmd(c: Client, args) -> int:
     """`sim peek --out PATH`: write the watch screen, print the reply minus the
     image bytes. Exit 0 when a frame was written, 1 when none was available.
 
-    Never autospawns: a viewer refreshing every 2 s must not boot a broker
-    (and keep it alive) just to look. With no broker running nothing drives
-    the simulator through ciqkit, so the passive grab runs here, in-process
-    (``source: "direct"``) -- read-only, so a user hold does not stop it.
+    A viewer refreshing every 2 s must not boot a broker just to look. With
+    no broker running nothing drives the simulator through ciqkit, so the
+    passive grab runs here, in-process (``source: "direct"``) -- read-only, so
+    a user hold does not stop it. Only when macOS refuses this process the
+    screen and ciqkit.app holds that grant is a broker started
+    (:func:`_peek_through_app`).
     """
     crop = "watch" if args.watch else "display"
     try:
         r = c.peek(crop)
     except BrokerNotRunning:
         r = _peek_direct(args.device, crop)
+        if r.get("screen_recording") is False:
+            r = _peek_through_app(c.sock_path, crop) or r
     png_b64 = r.pop("png_b64", None)
     if r.get("ok"):
         # A broker from before `crop` ignores the ask and draws the display.
@@ -1119,6 +1123,25 @@ def _peek_cmd(c: Client, args) -> int:
     r["path"] = os.path.abspath(args.out)
     print(json.dumps(r))
     return 0
+
+
+def _peek_through_app(sock_path: str, crop: str) -> dict | None:
+    """macOS refused this process the screen, and ciqkit.app -- which holds
+    Screen Recording under its own name (see ciqkit.macapp) -- is installed:
+    start the broker through it and look from there. The one case a peek
+    starts a broker, since nothing else could answer it. Peeks still do not
+    count as activity, so it leaves after its usual idle time; a viewer never
+    keeps it up. None when the app is not what would start it (a broker
+    started without it is refused the same way) or it did not come up."""
+    from .. import macapp
+    if os.environ.get("CIQKIT_PYTHON") or not macapp.installed_for_me():
+        return None
+    try:
+        r = Client(sock_path, autospawn=True).peek(crop)
+    except Exception:
+        return None
+    r["broker_started"] = True
+    return r
 
 
 def _note_crash(r: dict) -> None:
@@ -1257,7 +1280,11 @@ def _peek_direct(device: str | None, crop: str = "display") -> dict:
         return proto.error_reply(proto.E_INTERNAL, f"peek needs the sim extra "
                                  f"(pip install \"ciqkit[sim]\"): {exc}", hold=hd)
     except Exception as exc:     # e.g. no Screen Recording grant on macOS
-        return proto.error_reply(proto.E_INTERNAL, f"peek failed: {exc}", hold=hd)
+        r = proto.error_reply(proto.E_INTERNAL, f"peek failed: {exc}", hold=hd)
+        from ..capture import screenshot_utils as su
+        if isinstance(exc, su.ScreenRecordingDenied):
+            r["screen_recording"] = False
+        return r
     if img is None:
         return proto.error_reply(proto.E_NO_SIMULATOR,
                                  f"no simulator window to look at: {reason}",

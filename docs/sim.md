@@ -501,7 +501,11 @@ the reply without the image bytes:
   `{id, label, app, started, owner, client_pid}`.
   Peeks do not count as activity, so they never keep an idle broker up.
 * With no broker it does not start one: it grabs in-process (`source: "direct"`;
-  `--device` picks the display crop, default `venu3`).
+  `--device` picks the display crop, default `venu3`). One exception: when macOS
+  refuses that process Screen Recording (the reply then says
+  `screen_recording: false`) and ciqkit.app is installed, it starts the broker
+  through the app, which holds the grant, and answers from there
+  (`broker_started: true`). Peeks still do not keep it up.
 * No visible simulator window (not running, minimised, another Space):
   `{ok: false, code: "no_simulator", reason}`. When it is not running and macOS
   filed a simulator crash report in the last 15 minutes, the reply adds

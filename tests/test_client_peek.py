@@ -164,3 +164,42 @@ def test_a_broker_reply_gets_the_crash_too(tmp_path, monkeypatch, capsys, no_spa
         reason="the simulator is not running", hold=None))
     assert client.main(["peek", "--out", str(tmp_path / "x.png"), "--watch"]) == 1
     assert _out(capsys)["crashed_at"] == 5.0
+
+
+def _deny(hwnd=None):
+    from ciqkit.capture import screenshot_utils as su
+    raise su.ScreenRecordingDenied("no Screen Recording grant")
+
+
+def test_a_refused_look_starts_the_broker_through_the_app(tmp_path, monkeypatch, capsys,
+                                                          no_spawn):
+    from ciqkit import macapp
+    monkeypatch.setattr(session_mod.su, "peek_window", _deny)
+    monkeypatch.setattr(macapp, "installed_for_me", lambda: True)
+    monkeypatch.delenv("CIQKIT_PYTHON", raising=False)
+    buf = io.BytesIO()
+    Image.new("RGB", (3, 3), (7, 7, 7)).save(buf, format="PNG")
+    spawned = []
+
+    def peek(self, crop="display"):
+        if not self.autospawn:
+            raise client.BrokerNotRunning("no broker")
+        spawned.append(crop)
+        return {"ok": True, "png_b64": base64.b64encode(buf.getvalue()).decode(),
+                "crop": crop, "source": "broker", "running_job": None, "hold": None}
+    monkeypatch.setattr(client.Client, "peek", peek)
+    out = tmp_path / "x.png"
+    assert client.main(["peek", "--out", str(out), "--watch"]) == 0
+    r = _out(capsys)
+    assert spawned == ["watch"] and r["broker_started"] is True and r["crop"] == "watch"
+    assert Image.open(out).getpixel((0, 0)) == (7, 7, 7)
+
+
+def test_a_refused_look_without_the_app_starts_nothing(tmp_path, monkeypatch, capsys, no_spawn):
+    from ciqkit import macapp
+    monkeypatch.setattr(session_mod.su, "peek_window", _deny)
+    monkeypatch.setattr(macapp, "installed_for_me", lambda: False)
+    assert client.main(["peek", "--out", str(tmp_path / "x.png")]) == 1
+    r = _out(capsys)
+    assert r["code"] == proto.E_INTERNAL and r["screen_recording"] is False
+    assert "broker_started" not in r
