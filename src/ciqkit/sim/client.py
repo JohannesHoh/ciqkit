@@ -284,11 +284,16 @@ class Client:
     def status(self) -> dict:
         return _check(self._rpc({"op": proto.Op.STATUS}))
 
-    def peek(self) -> dict:
+    def peek(self, crop: str = "display") -> dict:
         """PEEK: the broker's latest look at the screen (see Broker._peek).
         Returned as is, error replies included: ``no_simulator`` and
-        ``no_frame`` are answers for a viewer, not failures to raise."""
-        return self._rpc({"op": proto.Op.PEEK}, read_timeout=CHEAP_RPC_TIMEOUT_S + 10.0)
+        ``no_frame`` are answers for a viewer, not failures to raise.
+        ``crop`` is sent only when it is not the default, so the request an
+        older broker sees is unchanged."""
+        req = {"op": proto.Op.PEEK}
+        if crop != "display":
+            req["crop"] = crop
+        return self._rpc(req, read_timeout=CHEAP_RPC_TIMEOUT_S + 10.0)
 
     def bump(self, job_id: str, priority: int = Priority.URGENT) -> dict:
         return _check(self._rpc({"op": proto.Op.BUMP, "job_id": job_id,
@@ -715,6 +720,12 @@ def build_parser(prog="ciqkit sim"):
     sp.add_argument("--device", default=None,
                     help="device id for the display crop when no broker is "
                          f"running (default: {proto.DEFAULT_DEVICE})")
+    sp.add_argument("--watch", action="store_true",
+                    help="the whole watch head as the simulator draws it (bezel "
+                         "and buttons) instead of the display alone; falls back "
+                         "to the display when the window shows no device art. "
+                         "Contains Garmin's device artwork: for a viewer, do not "
+                         "commit or redistribute it")
     sp = sub.add_parser(
         "wait",
         help="re-attach to a running job and wait for its result")
@@ -1090,11 +1101,15 @@ def _peek_cmd(c: Client, args) -> int:
     the simulator through ciqkit, so the passive grab runs here, in-process
     (``source: "direct"``) -- read-only, so a user hold does not stop it.
     """
+    crop = "watch" if args.watch else "display"
     try:
-        r = c.peek()
+        r = c.peek(crop)
     except BrokerNotRunning:
-        r = _peek_direct(args.device)
+        r = _peek_direct(args.device, crop)
     png_b64 = r.pop("png_b64", None)
+    if r.get("ok"):
+        # A broker from before `crop` ignores the ask and draws the display.
+        r.setdefault("crop", "display")
     if not (r.get("ok") and png_b64):
         print(json.dumps(r))
         return 1
@@ -1207,7 +1222,7 @@ def _write_atomic(path: str, data: bytes) -> None:
     os.replace(tmp, path)
 
 
-def _peek_direct(device: str | None) -> dict:
+def _peek_direct(device: str | None, crop: str = "display") -> dict:
     """The no-broker PEEK: one passive grab in this process."""
     from .. import hold as holdlib
     try:
@@ -1218,9 +1233,11 @@ def _peek_direct(device: str | None) -> dict:
     try:
         from .session import SimSession
         s = SimSession()
-        # Only the display crop reads this: the device whose art to measure.
+        # Only the crop reads this: the device whose art to measure.
         s.current = (None, device or proto.DEFAULT_DEVICE)
-        img, reason = s.peek()
+        img, reason = s.peek_raw()
+        if img is not None:
+            img, used = s.peek_view(img, crop)
     except ImportError as exc:
         return proto.error_reply(proto.E_INTERNAL, f"peek needs the sim extra "
                                  f"(pip install \"ciqkit[sim]\"): {exc}", hold=hd)
@@ -1235,7 +1252,7 @@ def _peek_direct(device: str | None) -> dict:
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return {"ok": True, "png_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
-            "captured_at": time.time(),
+            "crop": used, "captured_at": time.time(),
             "age_s": 0.0, "stale": False, "source": "direct",
             "running_job": None, "hold": hd}
 

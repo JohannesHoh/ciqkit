@@ -36,11 +36,13 @@ def test_peek_without_a_broker_grabs_in_process(tmp_path, monkeypatch, capsys, n
         calls.append(hwnd)
         return Image.new("RGB", (6, 4), (1, 2, 3)), ""
     monkeypatch.setattr(session_mod.su, "peek_window", fake_peek_window)
-    monkeypatch.setattr(session_mod.SimSession, "peek_crop", lambda self, img: img)
+    monkeypatch.setattr(session_mod.SimSession, "peek_view",
+                        lambda self, img, crop="display": (img, "display"))
     out = tmp_path / "x.png"
     assert client.main(["peek", "--out", str(out)]) == 0
     r = _out(capsys)
     assert r["ok"] and r["source"] == "direct" and r["path"] == str(out)
+    assert r["crop"] == "display"
     assert "png_b64" not in r and r["running_job"] is None and r["hold"] is None
     assert Image.open(out).size == (6, 4)
     assert calls == [None]
@@ -64,12 +66,49 @@ def test_peek_through_a_broker_writes_the_png_and_drops_the_bytes(tmp_path, monk
     reply = {"ok": True, "png_b64": base64.b64encode(buf.getvalue()).decode(),
              "captured_at": 1.0, "age_s": 0.2, "stale": False, "source": "cache",
              "running_job": None, "hold": None}
-    monkeypatch.setattr(client.Client, "peek", lambda self: dict(reply))
+    asked = []
+
+    def peek(self, crop="display"):
+        asked.append(crop)
+        return dict(reply)
+    monkeypatch.setattr(client.Client, "peek", peek)
     out = tmp_path / "y.png"
     assert client.main(["peek", "--out", str(out)]) == 0
     r = _out(capsys)
     assert r["source"] == "cache" and "png_b64" not in r
     assert Image.open(out).getpixel((0, 0)) == (9, 9, 9)
+    assert asked == ["display"] and r["crop"] == "display"
+    # --watch asks for the watch; a broker from before `crop` answers without
+    # the field, and what it drew is then the display.
+    assert client.main(["peek", "--out", str(out), "--watch"]) == 0
+    assert asked == ["display", "watch"] and _out(capsys)["crop"] == "display"
+    reply["crop"] = "watch"
+    assert client.main(["peek", "--out", str(out), "--watch"]) == 0
+    assert _out(capsys)["crop"] == "watch"
+
+
+def test_the_client_sends_crop_only_when_it_is_not_the_default(monkeypatch):
+    sent = []
+    monkeypatch.setattr(client.Client, "_rpc", lambda self, req, **k: sent.append(req) or {"ok": True})
+    c = client.Client(autospawn=False)
+    c.peek()
+    c.peek("watch")
+    assert sent == [{"op": proto.Op.PEEK}, {"op": proto.Op.PEEK, "crop": "watch"}]
+
+
+def test_peek_watch_without_a_broker_crops_the_watch(tmp_path, monkeypatch, capsys, no_spawn):
+    monkeypatch.setattr(session_mod.su, "peek_window",
+                        lambda hwnd=None: (Image.new("RGB", (6, 4), (1, 2, 3)), ""))
+    seen = []
+
+    def view(self, img, crop="display"):
+        seen.append(crop)
+        return img.resize((3, 3)), crop
+    monkeypatch.setattr(session_mod.SimSession, "peek_view", view)
+    out = tmp_path / "w.png"
+    assert client.main(["peek", "--out", str(out), "--watch"]) == 0
+    assert seen == ["watch"] and _out(capsys)["crop"] == "watch"
+    assert Image.open(out).size == (3, 3)
 
 
 def test_status_json_without_a_broker(capsys, no_spawn):

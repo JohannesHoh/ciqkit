@@ -1241,6 +1241,35 @@ def device_art_screen_circle(img, device_id, device_res=None):
     return None
 
 
+# Room beside the measured body for the buttons, which stand out of it and
+# sit on rows too few to count in the body's width plateau.
+WATCH_HEAD_PAD = 0.05
+
+
+def device_art_watch_box(img, device_id, device_res=None):
+    """The crop box (x0, y0, x1, y1) of the watch HEAD in a device-art capture:
+    the body's full width plus room for its buttons, and as tall, centred on
+    the display -- what a person sees of the watch, without the band. None
+    when :func:`device_art_screen_circle` is None (not device art, no SDK PNG).
+
+    Content-independent like the circle it is built from: the body's width is
+    the SDK PNG's, scaled by the measured glass, never read off screen pixels.
+    """
+    circle = device_art_screen_circle(img, device_id, device_res)
+    sdk = _sdk_body_metrics(device_id) if circle else None
+    if not circle or not sdk:
+        return None
+    cx, cy, r = circle
+    sdk_w, sdk_cx, _sdk_cy, scr_cx, _scr_cy, scr_r = sdk
+    scale = r / scr_r
+    body_cx = cx - (scr_cx - sdk_cx) * scale
+    half = sdk_w * scale * (0.5 + WATCH_HEAD_PAD)
+    W, H = img.size
+    box = (int(max(0, round(body_cx - half))), int(max(0, round(cy - half))),
+           int(min(W, round(body_cx + half))), int(min(H, round(cy + half))))
+    return box if box[2] > box[0] and box[3] > box[1] else None
+
+
 def find_display_circle(img, device_id=None, device_res=None):
     """Locate the round display in a simulator capture — the one detector
     callers should use.

@@ -28,8 +28,9 @@ class PeekSession(FakeSession):
         self.peek_s = 0.0
         self.window = True
         self.in_chunk = False
+        self.device_art = True
 
-    def peek(self):
+    def peek_raw(self):
         with self.lock:
             self.peeks.append((threading.current_thread(), self.in_chunk))
         time.sleep(self.peek_s)
@@ -37,8 +38,11 @@ class PeekSession(FakeSession):
             return None, "the simulator is not running"
         return Image.new("RGB", (8, 8), (0, 200, 0)), ""
 
-    def peek_crop(self, img):
-        return img
+    def peek_view(self, img, crop="display"):
+        # The watch crop is told apart by its size: it keeps the raw colour.
+        if crop == "watch" and self.device_art:
+            return img.resize((12, 12)), "watch"
+        return img, "display"
 
     def act(self, *a, **k):
         self.in_chunk = True
@@ -66,8 +70,12 @@ def start():
         b.handle({"op": Op.SHUTDOWN})
 
 
-def _peek(b):
-    return b.handle({"op": Op.PEEK})
+def _peek(b, crop=None):
+    return b.handle({"op": Op.PEEK, **({"crop": crop} if crop else {})})
+
+
+def _size(r):
+    return Image.open(io.BytesIO(base64.b64decode(r["png_b64"]))).size
 
 
 def _pixel(r):
@@ -85,6 +93,45 @@ def test_an_idle_peek_grabs_on_the_scheduler_worker_then_serves_the_cache(start)
     r2 = _peek(b)
     assert r2["ok"] and r2["source"] == "cache" and r2["captured_at"] == r["captured_at"]
     assert len(fake.peeks) == 1
+
+
+def test_the_watch_and_the_display_are_cut_from_one_grab(start):
+    b, fake = start()
+    d = _peek(b)
+    w = _peek(b, "watch")
+    assert d["ok"] and d["crop"] == "display" and _size(d) == (8, 8), d
+    assert w["ok"] and w["crop"] == "watch" and _size(w) == (12, 12), w
+    assert w["source"] == "cache" and w["captured_at"] == d["captured_at"]
+    assert len(fake.peeks) == 1
+
+
+def test_a_watch_peek_without_device_art_says_it_drew_the_display(start):
+    fake = PeekSession()
+    fake.device_art = False
+    b, _ = start(fake)
+    r = _peek(b, "watch")
+    assert r["ok"] and r["crop"] == "display" and _size(r) == (8, 8), r
+
+
+def test_an_unknown_crop_is_a_bad_request(start):
+    b, fake = start()
+    r = _peek(b, "band")
+    assert r["ok"] is False and r["code"] == proto.E_BAD_REQUEST, r
+    assert fake.peeks == []
+
+
+def test_a_peek_during_a_chunk_cuts_the_watch_from_the_jobs_frame(start):
+    fake = PeekSession()
+    fake.act_s = 0.6
+    b, _ = start(fake)
+    job = Job(app="appA", label="A", priority=Priority.NORMAL,
+              chunks=[Chunk(ChunkKind.ACT, {}, expected_s=0.5, max_s=5)])
+    assert b.handle({"op": Op.SUBMIT, "job": job.to_dict()})["ok"]
+    _wait_for(lambda: b._chunk_running and fake.last_frame is not None, what="chunk")
+    r = _peek(b, "watch")
+    assert r["ok"] and r["source"] == "job" and r["crop"] == "watch", r
+    assert _pixel(r) == (200, 0, 0) and _size(r) == (12, 12)
+    assert _wait_done(b, job.id).state == JobState.DONE
 
 
 def test_a_stale_cache_triggers_a_new_grab(start, monkeypatch):

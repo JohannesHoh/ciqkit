@@ -74,6 +74,9 @@ CHUNK_BUDGETS: dict[str, tuple[float, float]] = {
     ChunkKind.TEST_BATCH: (120.0, 900.0),
 }
 DEFAULT_DEVICE = "venu3"
+# What a PEEK may be cropped to: the round display (like a native shot), or
+# the whole watch head as the simulator draws it (bezel and buttons).
+PEEK_CROPS = ("display", "watch")
 
 
 @dataclass
@@ -516,9 +519,12 @@ class Op:
     # which cancels them (error_code E_SIM_QUIT). See Broker._quit.
     QUIT = "quit"
     # A passive look at the watch screen for a viewer (never focuses, clicks or
-    # launches anything; answered during a user hold too). {op, device?} ->
-    # {ok, png_b64, captured_at, age_s, stale, source: live|cache|job,
-    #  running_job, hold}. See Broker._peek.
+    # launches anything; answered during a user hold too). {op, crop?} ->
+    # {ok, png_b64, crop, captured_at, age_s, stale, source: live|cache|job,
+    #  running_job, hold}. `crop` is one of PEEK_CROPS (default "display"); the
+    # reply's `crop` is the one drawn ("watch" falls back to "display" when the
+    # capture is not device art; a broker from before it omits the field).
+    # See Broker._peek.
     PEEK = "peek"
 
 

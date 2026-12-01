@@ -805,39 +805,47 @@ class Broker:
                 log.warning("peek failed: %s", box["e"])
                 req.result = proto.error_reply(proto.E_INTERNAL, f"peek failed: {box['e']}")
             else:
-                png, reason = box["r"]
-                if png is None:
+                raw, reason = box["r"]
+                if raw is None:
                     req.result = proto.error_reply(
                         proto.E_NO_SIMULATOR, f"no simulator window to look at: {reason}",
                         reason=reason)
                 else:
-                    self._peek_cache = {"png": png, "captured_at": time.time(),
-                                        "source": "live"}
+                    self._peek_cache = {"raw": raw, "views": {},
+                                        "captured_at": time.time(), "source": "live"}
                     req.result = self._peek_cache
             self._peek_req = None
         req.done.set()
 
     def _peek_grab(self):
-        """(PNG bytes | None, reason). On the worker thread."""
-        img, reason = self.session.peek()
-        return (None, reason) if img is None else (_png(img), "")
+        """(raw window image | None, reason). On the worker thread.
+
+        The cache keeps the raw grab, and only the latest one: each viewer's
+        crop is cut from it on demand (:meth:`_view`), so a display
+        viewer and a watch viewer share one grab."""
+        return self.session.peek_raw()
+
+    def _view(self, entry, crop: str):
+        """``(PNG bytes, crop used)`` of a cache entry; cut and encoded once per
+        crop. Pure CV on an image already in memory, run on the asking server
+        thread without the lock: an entry is never changed once cached except
+        for this memo, and two viewers racing for one crop only cut it twice."""
+        views = entry["views"]
+        if crop not in views:
+            img, used = self.session.peek_view(entry["raw"], crop)
+            views[crop] = (_png(img), used)
+        return views[crop]
 
     def _job_frame_locked(self):
         """The session's own last frame, if newer than the cache, into the cache.
 
         Read while a chunk runs: no grab, only the frame the chunk's own capture
-        left behind. Cropping and encoding are pure CV on an image already in
-        memory, so they may run here, on a server thread."""
+        left behind, kept raw; the crop is cut by the asker (:meth:`_view`)."""
         lf = getattr(self.session, "last_frame", None)
         cache = self._peek_cache
         if not lf or (cache and lf[1] <= cache["captured_at"]):
             return
-        try:
-            png = _png(self.session.peek_crop(lf[0]))
-        except Exception:
-            log.exception("encoding the session's last frame for a peek failed")
-            return
-        self._peek_cache = {"png": png, "captured_at": lf[1], "source": "job"}
+        self._peek_cache = {"raw": lf[0], "views": {}, "captured_at": lf[1], "source": "job"}
 
     def _running_brief_locked(self):
         for j in self.jobs.values():
@@ -846,7 +854,7 @@ class Broker:
                         "owner": j.owner, "client_pid": j.client_pid}
         return None
 
-    def _peek(self) -> dict:
+    def _peek(self, crop: str = "display") -> dict:
         """PEEK: never interrupts a chunk, never launches, focuses or clicks.
 
         A fresh cached frame is answered at once. Otherwise, at a boundary or
@@ -885,8 +893,17 @@ class Broker:
                         hold=h.to_dict() if h is not None else None)
                 source = "job" if entry["source"] == "job" else "cache"
             running = self._running_brief_locked()
+        # Outside the lock: finding the watch is a detector run, and the
+        # scheduler must not wait on a viewer's crop.
+        try:
+            png, used = self._view(entry, crop)
+        except Exception as exc:
+            log.exception("cropping or encoding a peek frame failed")
+            return proto.error_reply(proto.E_INTERNAL, f"peek failed: {exc}",
+                                     hold=h.to_dict() if h is not None else None)
         age = max(0.0, time.time() - entry["captured_at"])
-        return {"ok": True, "png_b64": base64.b64encode(entry["png"]).decode("ascii"),
+        return {"ok": True, "png_b64": base64.b64encode(png).decode("ascii"),
+                "crop": used,
                 "captured_at": entry["captured_at"], "age_s": round(age, 2),
                 "stale": age >= PEEK_FRESH_S, "source": source,
                 "running_job": running, "hold": h.to_dict() if h is not None else None}
@@ -1588,7 +1605,10 @@ class Broker:
                     "install": os.path.dirname(os.path.abspath(ciqkit.__file__)),
                     "as_app": os.environ.get("CIQKIT_APP") == "1"}
         if op == Op.PEEK:
-            return self._peek()
+            crop = req.get("crop", "display")
+            if crop not in proto.PEEK_CROPS:
+                return _bad(f"peek crop must be one of {', '.join(proto.PEEK_CROPS)}")
+            return self._peek(crop)
         if op == Op.PREFLIGHT:
             # Answered here and not by the caller: macOS decides per responsible
             # process, and that is the broker's, not the asking terminal's.

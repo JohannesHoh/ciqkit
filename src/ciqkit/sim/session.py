@@ -212,18 +212,51 @@ class SimSession:
         self.last_frame = (img, time.time())
         return img
 
-    def peek(self):
-        """A passive look for a viewer: ``(display image, "")`` or ``(None,
-        reason)``. Never focuses, clicks or launches (su.peek_window), so it may
-        run during a user hold. Cropped like a native shot."""
-        img, reason = su.peek_window()
+    def peek_raw(self):
+        """A passive grab of the simulator window, uncropped: ``(image, "")``
+        or ``(None, reason)``. Never focuses, clicks or launches
+        (su.peek_window), so it may run during a user hold. A viewer crops it
+        with :meth:`peek_view`."""
+        return su.peek_window()
+
+    def peek(self, crop: str = "display"):
+        """A passive look for a viewer: ``(image, "")`` or ``(None, reason)``,
+        cropped as :meth:`peek_view` says."""
+        img, reason = self.peek_raw()
         if img is None:
             return None, reason
-        return self.peek_crop(img), ""
+        return self.peek_view(img, crop)[0], ""
 
     def peek_crop(self, img):
         """``img`` (a raw window grab) cropped to the display; pure CV."""
-        return self._crop_face(img) or img
+        return self.peek_view(img, "display")[0]
+
+    def peek_view(self, img, crop: str = "display"):
+        """``(image, crop used)`` for a raw window grab; pure CV.
+
+        ``display`` is the round display, cropped like a native shot.
+        ``watch`` is the whole watch head as the simulator draws it: bezel and
+        buttons, the band cut off (:meth:`_watch_box`). It contains Garmin's
+        device artwork, so it is for a viewer, never for a committed shot.
+        When the capture is not device art there is no watch to show and the
+        display crop stands in: the second value then says ``display``.
+        """
+        if crop == "watch":
+            box = self._watch_box(img)
+            if box is not None:
+                return img.crop(box), "watch"
+        return (self._crop_face(img) or img), "display"
+
+    def _watch_box(self, img):
+        """The watch head in a device-art capture (su.device_art_watch_box):
+        the body's full width with its buttons, as tall, centred on the
+        display -- what a person sees of the watch in the simulator, without
+        the length of band. None when the capture is not device art or the
+        device ships no SDK PNG to measure the body against."""
+        try:
+            return su.device_art_watch_box(img, self._device_id(), self._device_res())
+        except Exception:
+            return None
 
     # ── build (minimal; caller may pre-build instead) ──────────────────────────
     def build(self, app_dir: str, device: str = DEFAULT_DEVICE,

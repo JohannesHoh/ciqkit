@@ -276,3 +276,42 @@ def test_a_capture_that_is_not_that_device_at_1x_is_refused(tmp_path, monkeypatc
     retina.paste(art.resize((600, 840)), (10, 10))
     assert framing.sim_display_box(retina, "fakewatch") is None
     assert framing.sim_display_box(art, "no-such-device") is None
+
+
+# --- the watch crop a viewer may ask a peek for ------------------------------
+def _session():
+    from ciqkit.sim.session import SimSession
+    s = SimSession.__new__(SimSession)
+    s.current = (None, DEVICE)
+    s._loading_device = None
+    s._device_res = lambda device=None: DEVICE_RES
+    return s
+
+
+@pytest.mark.parametrize("content", [None, _qr_block, _bright_clock],
+                         ids=["dark", "qr-block", "bright-clock"])
+def test_a_watch_peek_shows_the_whole_head_centred_on_the_glass(installed_device, content):
+    """The whole watch head: the body's full width, as tall, centred on the
+    display, so the bezel and buttons show and the glass is never cut."""
+    img = _capture(content)
+    got, used = _session().peek_view(img, "watch")
+    assert used == "watch"
+    box = _session()._watch_box(img)
+    bx0, _by0, bx1, _by1 = [v * SCALE + o for v, o in zip(BODY, (20, 30, 20, 30))]
+    tx, ty, tr = _true_circle()
+    x0, y0, x1, y1 = box
+    assert x0 <= bx0 and x1 >= bx1                   # body and buttons, whole
+    assert y0 <= ty - tr and y1 >= ty + tr           # the glass, whole
+    assert abs((y0 + y1) / 2 - ty) <= 3              # centred on the glass
+    assert abs((x1 - x0) - (y1 - y0)) <= 4           # as tall as wide: no band
+    assert x0 >= bx0 - 0.1 * (bx1 - bx0)             # and not much more
+    assert got.size == (x1 - x0, y1 - y0)
+
+
+def test_a_watch_peek_of_a_bare_display_falls_back_to_the_display(installed_device):
+    """No device art (no white canvas, no body): nothing to show but the
+    display, and the answer says so."""
+    img = Image.new("RGB", (640, 900), (12, 12, 12))
+    ImageDraw.Draw(img).ellipse([170, 300, 470, 600], fill=(200, 200, 200))
+    _got, used = _session().peek_view(img, "watch")
+    assert used == "display"

@@ -475,16 +475,25 @@ a user's hold.
 
 ## Peek: looking without touching
 
-`ciqkit sim peek --out PATH [--device ID]` writes the current watch screen as a
-PNG (cropped like a native shot) for a viewer, such as a phone that refreshes
+`ciqkit sim peek --out PATH [--device ID] [--watch]` writes the current watch
+screen as a PNG (cropped like a native shot) for a viewer, such as a phone that refreshes
 every few seconds while the person works at the desktop. A peek never focuses,
 raises or un-minimises the simulator, never moves the pointer, never sends input
 and never launches anything, so it is answered during a user hold too. stdout is
 the reply without the image bytes:
 `{ok, captured_at, age_s, stale, source, running_job, hold, path}`.
 
-* With a broker running, it answers PEEK (`{op: "peek"}`, reply carries
-  `png_b64`). A frame younger than 1.5 s is served from its cache; otherwise the
+* `--watch` shows the whole watch head as the simulator draws it (bezel and
+  buttons, without the band) instead of the display alone: the body's width
+  from the SDK device PNG, scaled by the measured glass, so the screen's
+  content cannot move it. With no device art in the window it falls back to
+  the display; the reply's `crop` (`display` | `watch`) says which was drawn.
+  It contains Garmin's device artwork: for a viewer, never for a committed shot.
+* With a broker running, it answers PEEK (`{op: "peek", crop?}`, reply carries
+  `png_b64`). The broker keeps only its latest raw grab and cuts each crop
+  from it, so a display viewer and a watch viewer share one grab. A broker
+  from before `crop` ignores it and draws the display; the CLI then reports
+  `crop: "display"`. A frame younger than 1.5 s is served from its cache; otherwise the
   scheduler thread makes one passive grab at the next boundary, shared by every
   peek waiting (`source: "live"`). While a chunk runs nothing is grabbed: the
   answer is the session's own latest frame (`"job"`) or the cache (`"cache"`),
