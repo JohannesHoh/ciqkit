@@ -118,6 +118,25 @@ PEEK_MAX_S = 10.0
 PEEK_WAIT_S = 4.0
 
 
+# QUIT: how long a caller waits for the scheduler to reach a chunk boundary
+# (a chunk in flight under a hold just set, or one a forced quit waits out).
+# Past it nothing is closed and the answer is `in_use`: a chunk is never cut.
+QUIT_WAIT_S = 30.0
+# What a job a forced QUIT cancelled says about it.
+QUIT_FORCED = "cancelled: the simulator was closed by `ciqkit sim quit --force`"
+
+
+class _QuitRequest:
+    """One pending QUIT; a QUIT arriving before it is served shares it (and a
+    forced one makes it forced), so the simulator is closed once."""
+
+    def __init__(self, force: bool):
+        self.force = force
+        self.taken = False
+        self.done = threading.Event()
+        self.result = None
+
+
 class _PeekRequest:
     """One pending passive grab; every PEEK arriving before it is done shares it."""
 
@@ -181,6 +200,7 @@ class Broker:
         self._peek_cache = None
         self._peek_req = None
         self._chunk_running = False
+        self._quit_req = None           # a QUIT the scheduler thread owes
 
     # ── job selection ─────────────────────────────────────────────────────────
     def _runnable(self):
@@ -328,6 +348,11 @@ class Broker:
             # a user hold too. This is a boundary, so nothing else is in the
             # session.
             self._serve_peek()
+            if self._stop:
+                break
+            # Also at a boundary and also under a hold: closing the simulator
+            # is the person's own act, not automation driving it.
+            self._serve_quit()
             if self._stop:
                 break
             # The user hold, read at every chunk boundary -- the only point at
@@ -569,23 +594,148 @@ class Broker:
 
     def _quit_for_stop(self) -> None:
         """Stop mode closes the simulator (owner decision 2026-11-30: "I'm done
-        for today"). Bounded like every session call; a quit that will not
+        for today"). A failure is only logged: the jobs are cancelled and the
+        seed is out, so a window left open is cosmetic, and the user is at the
+        keyboard to close it."""
+        self._quit_session("for the user's stop")
+
+    def _quit_session(self, why: str) -> dict:
+        """Close the simulator on the bounded worker: the session's reply, or an
+        error reply. Scheduler thread, at a boundary. A quit that will not
         return is a worker stuck in the session, so the broker stops rather
         than run anything beside it."""
         box, t = self._in_worker(self.session.quit, ZOMBIE_GRACE_S)
         if t.is_alive():
-            log.error("closing the simulator for a user stop is still running "
-                      "after %.0fs; stopping the broker", ZOMBIE_GRACE_S)
-            self._fail_live("closing the simulator for the user's stop did not "
-                            "finish, so the broker stopped")
-            return
+            log.error("closing the simulator %s is still running after %.0fs; "
+                      "stopping the broker", why, ZOMBIE_GRACE_S)
+            self._fail_live(f"closing the simulator {why} did not finish, so the "
+                            f"broker stopped")
+            return proto.error_reply(
+                proto.E_INTERNAL, f"closing the simulator did not finish within "
+                f"{ZOMBIE_GRACE_S:.0f}s, so the broker stopped")
         if "e" in box:
             e = box["e"]
             if not isinstance(e, Exception):
                 raise e     # SystemExit & co. stay fatal on this thread
-            # The jobs are cancelled and the seed is out; a window left open is
-            # cosmetic, and the user is at the keyboard to close it.
-            log.warning("closing the simulator for a user stop failed: %s", e)
+            log.warning("closing the simulator %s failed: %s", why, e)
+            return proto.error_reply(proto.E_INTERNAL, str(e))
+        return box["r"]
+
+    # ── QUIT: close the simulator app ─────────────────────────────────────────
+    def _in_use_locked(self, live, hd) -> dict:
+        """The E_IN_USE refusal, naming who is using the simulator."""
+        running = self._running_brief_locked()
+        waiting = [j for j in live if running is None or j.id != running["id"]]
+        if running is not None:
+            who = [f"job {running['id']}", running["label"] or running["app"]]
+            if running["owner"]:
+                who.append(f"owner {running['owner']}")
+            if running["client_pid"]:
+                who.append(f"pid {running['client_pid']}")
+            msg = f"the simulator is in use by {', '.join(who)}"
+            if waiting:
+                msg += f", and {len(waiting)} more job(s) are waiting for it"
+        else:
+            msg = (f"{len(waiting)} job(s) are waiting for the simulator, which "
+                   f"would start again for them")
+        return proto.error_reply(
+            proto.E_IN_USE, msg + "; nothing was closed (--force cancels them)",
+            running_job=running, jobs=[self._job_brief(j) for j in live], hold=hd)
+
+    def _quit(self, force: bool) -> dict:
+        """QUIT: close the simulator, at the next chunk boundary.
+
+        Outside a user hold, a live job (running, or queued to run) refuses it
+        with E_IN_USE -- the next job would only start the simulator again --
+        unless ``force``, which cancels every live job (E_SIM_QUIT). Under a
+        hold it is not refused: the hold has parked the queue, and the person
+        closing the simulator is the hold's own point. A pause keeps its jobs;
+        they reload their app on resume, as after any hold. A QUIT never sets
+        or lifts a hold, and never launches anything.
+        """
+        h = self._current_hold()    # outside the lock: file I/O
+        hd = h.to_dict() if h is not None else None
+        with self.cond:
+            if self._stop:
+                return proto.error_reply(proto.E_SHUTTING_DOWN, proto.ERR_SHUTTING_DOWN)
+            live = self._non_terminal()
+            if h is None and live and not force:
+                return self._in_use_locked(live, hd)    # at once, not at a boundary
+            req = self._quit_req
+            if req is None:
+                req = self._quit_req = _QuitRequest(force)
+            elif not req.taken:
+                req.force = req.force or force
+            self.cond.notify_all()
+        deadline = time.time() + QUIT_WAIT_S
+        while not req.done.wait(0.25):
+            with self.cond:
+                now = time.time()
+                if req.taken:
+                    # Being served; the close itself is bounded by ZOMBIE_GRACE_S.
+                    if now < deadline + ZOMBIE_GRACE_S + 5.0:
+                        continue
+                    break
+                if not self._stop and now < deadline:
+                    continue
+                # Not served: the broker is stopping (idle exit included), or a
+                # chunk is still running. Never cut a chunk: withdraw, and say
+                # who still holds the simulator.
+                if self._quit_req is req:
+                    self._quit_req = None
+                if self._stop:
+                    return proto.error_reply(proto.E_SHUTTING_DOWN, proto.ERR_SHUTTING_DOWN)
+                r = self._in_use_locked(self._non_terminal(), hd)
+                r["error"] = (f"a chunk was still running after {QUIT_WAIT_S:.0f}s; "
+                              + r["error"])
+                return r
+        return req.result or proto.error_reply(
+            proto.E_INTERNAL, "closing the simulator did not report back")
+
+    def _serve_quit(self) -> None:
+        """Make the close a QUIT asked for. Scheduler thread, at a boundary, so
+        nothing is in the session and no job can start in between: the check
+        and the close are one step. The verdict is re-taken here, since jobs
+        may have been submitted (or a hold set) since the QUIT arrived."""
+        with self.cond:
+            req = self._quit_req
+            if req is None or req.taken:
+                return
+            req.taken = True
+        h = self._current_hold()    # outside the lock: file I/O
+        hd = h.to_dict() if h is not None else None
+        result = None
+        with self.cond:
+            live = self._non_terminal()
+            cancelled = []
+            if h is None and live:
+                if not req.force:
+                    result = self._in_use_locked(live, hd)
+                else:
+                    for j in live:
+                        j.error = QUIT_FORCED
+                        j.error_code = proto.E_SIM_QUIT
+                        # _finish schedules the seed owner's restore, as a CANCEL does.
+                        self._finish(j, JobState.CANCELLED)
+                        cancelled.append(j.id)
+                    log.info("sim quit --force cancelled %s", ", ".join(cancelled))
+            if result is None:
+                # The app is gone: no job may take the warm path on it (a paused
+                # one reloads on resume, as after any hold).
+                self._load_gen += 1
+                self.session.current = None
+            self.cond.notify_all()
+        if result is None:
+            r = self._quit_session("for `ciqkit sim quit`")
+            if proto.error_code(r) is None and r.get("ok") is False:
+                r = proto.error_reply(proto.E_INTERNAL,
+                                      "the simulator is still running after the kill", **r)
+            result = {**r, "cancelled": cancelled, "hold": hd}
+        with self.cond:
+            req.result = result
+            if self._quit_req is req:
+                self._quit_req = None
+        req.done.set()
 
     def _end_hold(self) -> None:
         """The hold has lifted (resumed, or a timed pause ran out)."""
@@ -692,7 +842,8 @@ class Broker:
     def _running_brief_locked(self):
         for j in self.jobs.values():
             if j.state == JobState.RUNNING:
-                return {"id": j.id, "label": j.label, "app": j.app, "started": j.started}
+                return {"id": j.id, "label": j.label, "app": j.app, "started": j.started,
+                        "owner": j.owner, "client_pid": j.client_pid}
         return None
 
     def _peek(self) -> dict:
@@ -1415,7 +1566,10 @@ class Broker:
             self.cond.notify_all()      # waiters re-judge now, not at their next poll
 
     # ── op handlers (called from server threads) ───────────────────────────────
-    def handle(self, req: dict) -> dict:
+    def handle(self, req: dict, client_pid: int | None = None) -> dict:
+        """Answer one request. ``client_pid`` is the kernel's word for the
+        process on the other end of the connection (None where the transport
+        cannot tell); a SUBMIT records it on the job."""
         # Malformed requests answer "bad request: <what>" rather than the text
         # of whatever exception the missing key raised further down ("'list'
         # object has no attribute 'get'", "'job_id'"), which named no field.
@@ -1444,6 +1598,7 @@ class Broker:
             if not isinstance(req.get("job"), dict):
                 return _bad("submit needs a job object")
             job = Job.from_dict(req["job"])
+            job.client_pid = client_pid
             errs = proto.validate_job(job)
             if errs:
                 return proto.error_reply(proto.E_INVALID,
@@ -1545,6 +1700,11 @@ class Broker:
                         self._restore_pending = True
                 self.cond.notify_all()
             return {"ok": True}
+        if op == Op.QUIT:
+            force = req.get("force", False)
+            if not isinstance(force, bool):
+                return _bad("quit force must be true or false")
+            return self._quit(force)
         if op == Op.SHUTDOWN:
             # Queued and paused jobs will never run in this process: fail them
             # now, so their WAITs answer with a reason instead of a dropped
@@ -1640,6 +1800,7 @@ class Broker:
                 "priority": j.priority, "eff": round(j.effective_priority(now), 1),
                 "chunk": j.chunk_ix, "chunks": len(j.chunks),
                 "eta_s": round(j.expected_total_s(), 1), "owner": j.owner,
+                "client_pid": j.client_pid,
                 "held": bool(held) and j.state not in TERMINAL,
                 "created": j.created, "started": j.started, "running_s": running_s}
 
@@ -1942,6 +2103,8 @@ def _handle_conn(broker: Broker, conn: socket.socket,
                     _refuse(conn, proto.error_reply(proto.E_UNAUTHORIZED, "unauthorized"))
                     return
                 conn.settimeout(3600)
+            # Once per connection: the kernel recorded it at connect().
+            peer = transport.peer_pid(conn)
             while True:
                 # Bounded read: `for line in f` buffers until a newline, however
                 # far away, so one peer could make this thread hold any amount
@@ -1967,7 +2130,7 @@ def _handle_conn(broker: Broker, conn: socket.socket,
                         resp = proto.error_reply(proto.E_BAD_REQUEST, str(e))
                     else:
                         try:
-                            resp = broker.handle(req)
+                            resp = broker.handle(req, client_pid=peer)
                         except Exception as e:  # noqa: BLE001
                             log.exception("request handler failed")
                             resp = proto.error_reply(proto.E_INTERNAL, str(e))

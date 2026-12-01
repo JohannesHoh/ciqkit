@@ -83,7 +83,9 @@ def test_orphan_monkeydo_pkill_carries_timeout(calls):
 
 
 def test_restart_simulator_pkill_carries_timeout(calls, monkeypatch):
-    monkeypatch.setattr(su, "find_sim_window", lambda *a, **k: 1)
+    from ciqkit.capture import simctl
+    # "Running" is read from the process table (pgrep), not the window.
+    monkeypatch.setattr(simctl, "simulator_pids", lambda: [123])
     monkeypatch.setattr(su, "ensure_simulator", lambda: 2)
     assert su._restart_simulator() == 2
     pkills = [(a, kw) for a, kw in calls if a[0] == "pkill"]

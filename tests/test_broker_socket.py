@@ -345,7 +345,7 @@ def test_the_job_level_codes():
 def test_a_handler_crash_is_an_internal_error(monkeypatch):
     b = broker_mod.Broker(session=_NoSession())
 
-    def boom(req):
+    def boom(req, **_k):
         raise RuntimeError("kaboom")
     monkeypatch.setattr(b, "handle", boom)
     a, z = socket.socketpair()

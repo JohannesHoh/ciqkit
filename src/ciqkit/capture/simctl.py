@@ -218,15 +218,49 @@ def _restart_simulator():
     return _su().ensure_simulator()
 
 
+def simulator_pids() -> list | None:
+    """This user's running Connect IQ simulator processes, from the process
+    table alone. None where ciqkit cannot list them (Linux, or the listing
+    failed).
+
+    No window lookup: on macOS that is an Apple Event to System Events, which
+    needs an Accessibility grant the calling process may not have (a CLI run
+    from a service), and without it reads "no window" while the simulator runs.
+    Scoped like the kill: own uid on macOS, own logon session on Windows.
+    """
+    su = _su()
+    if su.IS_WIN:
+        from .. import _winapi
+        try:
+            return _winapi.pids_named("simulator.exe")
+        except Exception:
+            return None
+    if su.IS_MAC:
+        try:
+            r = su.subprocess.run(["pgrep", "-x", "-u", str(os.getuid()), "simulator"],
+                                  capture_output=True, text=True, timeout=5)
+        except Exception:
+            return None
+        if r.returncode not in (0, 1):      # 1 is "none matched"; 2/3 are errors
+            return None
+        return [int(t) for t in (r.stdout or "").split() if t.isdigit()]
+    return None
+
+
 def _quit_simulator(why: str = "closing") -> bool:
     """Kill the CIQ simulator without relaunching it. True if one was running.
 
     The kill half of :func:`_restart_simulator`, with the same uid / logon
-    session scoping; the user hold's Stop mode uses it on its own ("I'm done
-    for today": close the window, do not bring it back).
+    session scoping; the user hold's Stop mode and `ciqkit sim quit` use it on
+    its own ("I'm done for today": close the window, do not bring it back).
+    "Running" is read from the process table where it can be: a simulator
+    with no device window (still starting, only a dialog up) is running too.
     """
-    hwnd = _su().find_sim_window()
-    if not hwnd:
+    pids = simulator_pids()
+    if pids is None:
+        if not _su().find_sim_window():
+            return False
+    elif not pids:
         return False
     _su().log.info("%s the Connect IQ simulator", why)
     if _su().IS_WIN:
@@ -237,3 +271,33 @@ def _quit_simulator(why: str = "closing") -> bool:
         _su()._pkill_best_effort(["-x", "-u", str(os.getuid()), "simulator"])
     _su().time.sleep(2)
     return True
+
+
+#: How long :func:`quit_simulator` waits for a killed simulator to be gone.
+QUIT_GONE_WAIT_S = 8.0
+
+
+def quit_simulator(why: str = "closing") -> dict:
+    """Close the simulator and confirm it is gone.
+
+    ``{"was_running", "still_running"}``: ``still_running`` is True when a
+    simulator process outlived the kill by :data:`QUIT_GONE_WAIT_S`, None where
+    processes cannot be listed. Raises RuntimeError off macOS and Windows,
+    where ciqkit has no hold on the simulator at all: "nothing was running"
+    there would be a guess.
+    """
+    su = _su()
+    if not (su.IS_MAC or su.IS_WIN):
+        raise RuntimeError("closing the simulator is supported on macOS and Windows only")
+    if not _quit_simulator(why):
+        return {"was_running": False, "still_running": False}
+    deadline = su.time.time() + QUIT_GONE_WAIT_S
+    while True:
+        pids = simulator_pids()
+        if pids is None or not pids:
+            return {"was_running": True, "still_running": None if pids is None else False}
+        if su.time.time() >= deadline:
+            su.log.warning("the simulator (pid %s) is still running after the kill",
+                           ", ".join(map(str, pids)))
+            return {"was_running": True, "still_running": True}
+        su.time.sleep(0.25)

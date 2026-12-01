@@ -143,6 +143,13 @@ class Job:
     # branch on it (E_USER_STOPPED). Server-owned like `error`: never read from
     # the wire, so a client cannot pass its own job off as stopped by the user.
     error_code: str | None = None
+    # The OS pid of the process that submitted the job, as the kernel reports
+    # the peer of the broker's unix socket (LOCAL_PEERPID / SO_PEERCRED). None
+    # where the transport cannot tell (loopback TCP: Windows, or
+    # CIQSIM_TRANSPORT=tcp) and for a job not submitted over a socket.
+    # Server-owned like `error_code`: a field a client sent would name whoever
+    # it liked, so "who holds the simulator" would be its word, not the OS's.
+    client_pid: int | None = None
 
     # Effective priority: ages toward more-urgent the longer a job WAITS, so a
     # flood of urgent work cannot starve a batch job forever. One tier per
@@ -502,6 +509,12 @@ class Op:
     PING = "ping"          # {op} -> {ok, pid, uptime_s, version, install, as_app}
     PREFLIGHT = "preflight"  # {op, request?} -> {ok, passed, as_app, error?, ...}
     SHUTDOWN = "shutdown"  # {op}                            -> {ok}  (admin/tests)
+    # Close the simulator app (`ciqkit sim quit`). Served by the scheduler thread
+    # at a chunk boundary, like every session call. {op, force?} ->
+    # {ok, was_running, still_running, cancelled: [job ids], hold}. Refused
+    # with E_IN_USE while jobs are live outside a user hold, unless `force`,
+    # which cancels them (error_code E_SIM_QUIT). See Broker._quit.
+    QUIT = "quit"
     # A passive look at the watch screen for a viewer (never focuses, clicks or
     # launches anything; answered during a user hold too). {op, device?} ->
     # {ok, png_b64, captured_at, age_s, stale, source: live|cache|job,
@@ -538,9 +551,17 @@ E_USER_STOPPED = "user_stopped"
 E_NO_SIMULATOR = "no_simulator"
 # PEEK: a job is driving the simulator and no frame has been seen yet. Retry.
 E_NO_FRAME = "no_frame"
+# QUIT refused: jobs are using the simulator (or, with no broker, a script holds
+# the `sim` lease). The reply names them: `running_job`, `jobs` (or `lease`).
+# Nothing was closed; retry later, or pass `force`.
+E_IN_USE = "in_use"
+# A forced QUIT cancelled this job: someone closed the simulator under it. Final,
+# like E_USER_STOPPED, but no hold is left behind: a new job may start it again.
+E_SIM_QUIT = "sim_quit"
 ERROR_CODES = frozenset({E_SHUTTING_DOWN, E_NO_SUCH_JOB, E_INVALID, E_BAD_REQUEST,
                          E_WAIT_TIMEOUT, E_UNAUTHORIZED, E_BUSY, E_INTERNAL,
-                         E_HELD, E_USER_STOPPED, E_NO_SIMULATOR, E_NO_FRAME})
+                         E_HELD, E_USER_STOPPED, E_NO_SIMULATOR, E_NO_FRAME,
+                         E_IN_USE, E_SIM_QUIT})
 
 # A broker from before codes answers with text alone. Its exact messages, and
 # the prefixes of the ones it built, so a newer client still tells them apart.

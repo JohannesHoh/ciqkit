@@ -56,7 +56,8 @@ cli.py  ──►  sim/client.py ──sim/transport.py (JSON lines)──►  s
 * **`sim/protocol.py`** — the shared vocabulary: `Job` (ordered list of `Chunk`s
   + priority/device/owner), `ChunkKind`, `JobState`, `Op`, `Priority`. **Keep it
   stdlib-only and JSON-serialisable.** `Job.from_dict` reads only
-  `Job.CLIENT_FIELDS`; `state`, `chunk_ix`, `results` and the timestamps are the
+  `Job.CLIENT_FIELDS`; `state`, `chunk_ix`, `results`, the timestamps and
+  `client_pid` (the submitter, from the socket peer: `transport.peer_pid`) are the
   daemon's own and are **not** readable from the wire (see the invariant below).
 * **`sim/broker.py`** — the daemon. One scheduler thread runs jobs **one chunk at
   a time**, re-selecting the best job at every boundary; that boundary is the only

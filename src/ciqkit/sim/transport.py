@@ -29,6 +29,8 @@ import json
 import os
 import secrets
 import socket
+import struct
+import sys
 
 from . import protocol as proto
 
@@ -83,6 +85,36 @@ class Listener:
             self.sock.close()
         finally:
             remove_endpoint(self.endpoint)
+
+
+# macOS <sys/un.h>: SOL_LOCAL and LOCAL_PEERPID, which CPython does not export.
+_SOL_LOCAL = 0
+_LOCAL_PEERPID = 0x002
+
+
+def peer_pid(conn: socket.socket) -> int | None:
+    """The OS pid of the process on the other end of an accepted connection.
+
+    Asked of the kernel, never of the client: a pid a client sends is whatever
+    it likes. macOS answers LOCAL_PEERPID and Linux SO_PEERCRED, both for unix
+    sockets only, and both give the process that called ``connect()``. A
+    loopback TCP connection (Windows, ``CIQSIM_TRANSPORT=tcp``) carries no
+    such record, so the answer there is None, as it is on any failure.
+    """
+    if not hasattr(socket, "AF_UNIX") or conn.family != socket.AF_UNIX:
+        return None
+    try:
+        if sys.platform == "darwin":
+            pid = conn.getsockopt(_SOL_LOCAL, _LOCAL_PEERPID)
+        elif hasattr(socket, "SO_PEERCRED"):
+            raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                  struct.calcsize("3i"))
+            pid = struct.unpack("3i", raw)[0]      # struct ucred: pid, uid, gid
+        else:
+            return None
+    except OSError:
+        return None
+    return pid if isinstance(pid, int) and pid > 0 else None
 
 
 def remove_endpoint(endpoint: str) -> None:

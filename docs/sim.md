@@ -488,7 +488,8 @@ the reply without the image bytes:
   scheduler thread makes one passive grab at the next boundary, shared by every
   peek waiting (`source: "live"`). While a chunk runs nothing is grabbed: the
   answer is the session's own latest frame (`"job"`) or the cache (`"cache"`),
-  with `stale: true` and its age. `running_job` is `{id, label, app, started}`.
+  with `stale: true` and its age. `running_job` is
+  `{id, label, app, started, owner, client_pid}`.
   Peeks do not count as activity, so they never keep an idle broker up.
 * With no broker it does not start one: it grabs in-process (`source: "direct"`;
   `--device` picks the display crop, default `venu3`).
@@ -497,7 +498,57 @@ the reply without the image bytes:
   otherwise.
 
 `ciqkit sim status --json` prints the status reply as JSON; each job carries
-`created`, `started` (epoch s) and `running_s`, and the reply `broker_uptime_s`.
+`created`, `started` (epoch s), `running_s`, `owner` (`CIQKIT_SESSION_LABEL`) and
+`client_pid`, and the reply `broker_uptime_s`.
+
+`client_pid` is the process that submitted the job, as the kernel reports the
+peer of the broker's unix socket (`LOCAL_PEERPID` on macOS, `SO_PEERCRED` on
+Linux). It is never read from the request, so it says which process holds the
+simulator rather than which one a client claims to be. For `ciqkit sim shot` it
+is that `ciqkit` process, for MCP jobs the MCP server. On the TCP transport
+(Windows, or `CIQSIM_TRANSPORT=tcp`) the kernel keeps no such record, and it is
+`null`. The human `status` table shows it as `PID` (`-` when unknown).
+
+## Closing the simulator: `quit`
+
+```
+ciqkit sim quit            # close the simulator app
+ciqkit sim quit --force    # close it even while jobs are using it (cancels them)
+```
+
+Closes the Connect IQ simulator and confirms it is gone. It never starts a broker
+or a simulator. stdout is one JSON object, stderr one line for a person:
+`{ok, was_running, still_running, cancelled, hold, via}`, where `via` is `broker`
+or `direct`.
+
+* **No simulator running**: `was_running: false`, exit 0.
+* **With a broker running**, the broker closes it at the next chunk boundary, like
+  any session call, so no chunk is cut and no job starts in between. Outside a
+  user hold any live job refuses it, including one only queued (it would start
+  the simulator again at once): `{ok: false, code: "in_use", error, running_job,
+  jobs, hold}`, exit 75, nothing closed. `running_job` is `{id, label, app,
+  started, owner, client_pid}`, or null when jobs only wait. `--force` cancels
+  every live job (state `cancelled`, `error_code: "sim_quit"`) and then closes
+  it. If a chunk is still running 30 s later, nothing is closed and the answer
+  is `in_use`.
+* **With no broker**, nothing in ciqkit is driving the simulator, so `quit`
+  closes it in its own process, found in the process table (no window lookup, so
+  no Accessibility grant is needed). It takes the machine-wide `sim` lease
+  without waiting: when a script holds it, the answer is `in_use` with
+  `lease: {who, pid, since}`, exit 75. `--force` closes it anyway.
+* **During a user hold** it is allowed without `--force`. The hold has already
+  parked the queue, and closing the simulator is the person taking the computer
+  back, which is what a hold is for. A pause keeps its jobs; on resume they
+  reload their app, which starts the simulator again. `quit` never sets or lifts
+  a hold: `ciqkit hold --stop` closes the simulator and keeps it closed.
+
+Exit codes: 0 closed, or none was running; 75 refused (`in_use`): retry later or
+use `--force`; 1 the close failed (`still_running: true` when a simulator
+process outlived the kill) or this platform has no simulator control.
+
+Platforms: macOS (`pkill -x -u <uid> simulator`) and Windows (`simulator.exe`
+in the caller's logon session), the same kill a restart uses. On Linux ciqkit
+has no hold on the simulator, and `quit` exits 1 rather than guess.
 
 ## Using it as a library
 

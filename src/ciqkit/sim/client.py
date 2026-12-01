@@ -297,6 +297,15 @@ class Client:
     def cancel(self, job_id: str) -> dict:
         return _check(self._rpc({"op": proto.Op.CANCEL, "job_id": job_id}))
 
+    def quit(self, force: bool = False) -> dict:
+        """Close the simulator app (QUIT). Raises BrokerError: ``in_use`` when
+        live jobs refuse it (``force`` cancels them), ``shutting_down`` when the
+        broker is on its way out. Waits for the broker's next chunk boundary
+        (up to its QUIT_WAIT_S) plus the close itself (CIQSIM_ZOMBIE_GRACE_S)."""
+        grace = float(os.environ.get("CIQSIM_ZOMBIE_GRACE_S", "60"))
+        return _check(self._rpc({"op": proto.Op.QUIT, "force": bool(force)},
+                                read_timeout=30.0 + grace + 15.0))
+
     def shutdown(self, wait_s: float = 30.0) -> dict:
         """Stop the broker and return once it has actually exited.
 
@@ -562,7 +571,8 @@ def build_parser(prog="ciqkit sim"):
         epilog="exit codes: 0 ok; 1 the job or the broker failed; 2 usage error; "
                "3 an expected anchor was contradicted; 75 (EX_TEMPFAIL) the user "
                "paused or stopped the simulator and the command gave up "
-               "(see --on-hold): retry later.",
+               "(see --on-hold), or `quit` was refused because jobs or a lease "
+               "are using the simulator: retry later.",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -729,6 +739,14 @@ def build_parser(prog="ciqkit sim"):
     on_hold_opt(sp)
     sp.add_argument("--priority", choices=list(jobs.PRIORITIES))
     sp.add_argument("--urgent", action="store_true")
+    sp = sub.add_parser(
+        "quit", help="close the simulator app. Refused (exit 75) while jobs or "
+                     "a script's `sim` lease are using it; allowed during a "
+                     "hold, whose queue it keeps. Never starts a broker or a "
+                     "simulator")
+    sp.add_argument("--force", action="store_true",
+                    help="close it anyway: cancel every live job (code sim_quit), "
+                         "or ignore the lease holder")
     sub.add_parser("shutdown", help="stop the broker daemon")
     sub.add_parser("ping", help="check whether the broker is alive")
     return p
@@ -764,6 +782,8 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.cmd == "peek":
         return _peek_cmd(Client(autospawn=False), args)
+    if args.cmd == "quit":
+        return _quit_cmd(Client(autospawn=False), args)
     c = Client(autospawn=args.cmd not in _READ_ONLY)
 
     if args.cmd in _READ_ONLY:
@@ -1085,6 +1105,100 @@ def _peek_cmd(c: Client, args) -> int:
     return 0
 
 
+def _quit_cmd(c: Client, args) -> int:
+    """`sim quit [--force]`: close the simulator app. JSON on stdout, one human
+    line on stderr. Exit 0 when it is closed or none was running, 75 when jobs
+    or a lease holder refused it, 1 when closing failed.
+
+    Never autospawns, and never launches anything: with a broker running the
+    broker closes it at a chunk boundary (its scheduler is the one actor on the
+    simulator); with none, nothing in ciqkit drives it, so it is closed here.
+    """
+    try:
+        r = {**c.quit(force=args.force), "via": "broker"}
+    except BrokerNotRunning:
+        r = _quit_direct(args.force)
+    except BrokerError as e:
+        r = {**e.reply, "via": "broker"}
+        if e.code == proto.E_SHUTTING_DOWN and c.wait_gone(30.0):
+            r = _quit_direct(args.force)        # it went: nothing drives it now
+        elif e.code == proto.E_BAD_REQUEST and "unknown op" in e.message:
+            r = {**r, "error": f"{r.get('error')} (the running broker predates "
+                                f"`sim quit`: `ciqkit sim shutdown`, then retry)"}
+    print(json.dumps(r))
+    print(_quit_line(r), file=sys.stderr)
+    code = proto.error_code(r)
+    if code is None:
+        return 0
+    return EX_TEMPFAIL if code == proto.E_IN_USE else 1
+
+
+def _quit_line(r: dict) -> str:
+    if proto.error_code(r) is not None:
+        return f"not closed: {r.get('error')}"
+    line = ("simulator closed" if r.get("was_running")
+            else "no simulator was running; nothing to close")
+    if r.get("cancelled"):
+        line += f"; cancelled {len(r['cancelled'])} job(s)"
+    if r.get("hold"):
+        line += f"; still held: {_describe_hold(r['hold'])}"
+    return line
+
+
+def _quit_direct(force: bool) -> dict:
+    """The no-broker QUIT: closed in this process, by the process table (no
+    window lookup, so no Accessibility grant is needed here).
+
+    Under the machine-wide `sim` lease, taken without waiting: a script holding
+    it is using the simulator (refused, unless ``force``), and while we hold it
+    a broker that starts meanwhile cannot begin a job on the simulator being
+    closed. Under a user hold the lease refuses everyone; closing goes ahead
+    without it, since it is the person's own act, not automation driving.
+    """
+    from .. import hold as holdlib
+    from .. import leases
+    try:
+        h = holdlib.current()
+    except Exception:
+        h = None
+    hd = h.to_dict() if h is not None else None
+
+    def close() -> dict:
+        try:
+            from ..capture import simctl
+            r = simctl.quit_simulator("closing (ciqkit sim quit)")
+        except ImportError as exc:
+            return proto.error_reply(proto.E_INTERNAL, f"quit needs the sim extra "
+                                     f"(pip install \"ciqkit[sim]\"): {exc}", hold=hd,
+                                     via="direct")
+        except Exception as exc:
+            return proto.error_reply(proto.E_INTERNAL, f"closing the simulator failed: "
+                                     f"{exc}", hold=hd, via="direct")
+        out = {"ok": True, **r, "cancelled": [], "hold": hd, "via": "direct"}
+        if r["still_running"]:
+            out = proto.error_reply(proto.E_INTERNAL, "the simulator is still running "
+                                    "after the kill", **{**out, "ok": False})
+        return out
+
+    try:
+        with leases.lease("sim", timeout=0, meta={"who": "ciqkit sim quit"},
+                          log=lambda _msg: None):
+            return close()
+    except leases.LeaseHeld:
+        return close()
+    except leases.LeaseTimeout:
+        holder = next((x for x in leases.status() if x.get("resource") == "sim"), None)
+        if force:
+            return close()
+        who = (holder or {}).get("who") or "another process"
+        pid = (holder or {}).get("pid")
+        return proto.error_reply(
+            proto.E_IN_USE, f"the `sim` lease is held by {who}"
+            + (f" (pid {pid})" if pid else "")
+            + "; nothing was closed (--force closes it anyway)",
+            lease=holder, hold=hd, via="direct")
+
+
 def _write_atomic(path: str, data: bytes) -> None:
     """A viewer polling ``path`` never reads a half-written PNG."""
     tmp = f"{path}.{os.getpid()}.tmp"
@@ -1290,10 +1404,13 @@ def _print_status(st):
     if not rows:
         print("  (no jobs)")
         return
-    print(f"  {'ID':12} {'STATE':9} {'PRIO':5} {'EFF':6} {'CHUNK':7} {'ETA':6} LABEL")
+    print(f"  {'ID':12} {'STATE':9} {'PRIO':5} {'EFF':6} {'CHUNK':7} {'ETA':6} "
+          f"{'PID':7} LABEL")
     for j in rows:
+        # PID: the process that submitted it ("-" where the transport cannot tell).
         print(f"  {j['id']:12} {j['state']:9} {j['priority']:<5} {j['eff']:<6} "
-              f"{str(j['chunk'])+'/'+str(j['chunks']):7} {str(j['eta_s'])+'s':6} {j['label']}")
+              f"{str(j['chunk'])+'/'+str(j['chunks']):7} {str(j['eta_s'])+'s':6} "
+              f"{str(j.get('client_pid') or '-'):7} {j['label']}")
 
 
 if __name__ == "__main__":

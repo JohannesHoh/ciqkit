@@ -29,6 +29,17 @@ has, install from a clone (`pip install -e ".[sim]"`).
   broker or a simulator), served from a 1.5 s frame cache and never interrupting a
   running chunk. Job briefs in `status` gain `created`, `started` and `running_s`,
   the reply gains `broker_uptime_s`, and `ciqkit sim status --json` prints it raw.
+* `ciqkit sim quit [--force]` closes the simulator app. While jobs are live
+  outside a user hold it is refused with exit 75 (code `in_use`), naming the
+  running job's label, owner and pid; `--force` cancels them (code `sim_quit`).
+  Allowed during a hold, whose queue it keeps. Never starts a broker or a
+  simulator: with a broker running, the broker closes it at the next chunk
+  boundary; with none, it is closed in-process under the `sim` lease (a script
+  holding that lease also refuses it). macOS and Windows.
+* Every job records `client_pid`: the process that submitted it, as the kernel
+  reports the broker socket's peer (macOS, Linux), never as the client claims.
+  `null` on the TCP transport (Windows). It is in `status` (`--json`, and a PID
+  column in the table) and in PEEK's `running_job`, which also gains `owner`.
 * A Claude Code plugin (`plugin/`, listed by `.claude-plugin/marketplace.json`):
   the `ciqsim` MCP server plus a `ciqkit` skill that teaches an agent the
   test–shoot–look–layout loop and how to read verdicts and exit codes.
@@ -542,6 +553,10 @@ release, not by review:
 
 ### Changed
 
+* Closing or restarting the simulator finds it in the process table (own uid
+  on macOS, own logon session on Windows), not by its device window, so a
+  simulator with no device window up (still starting, only a dialog showing)
+  is closed too, and no Accessibility grant is needed to see it.
 * Screenshots are native by default. `sim shot`, `shots`, `shot-on` and
   `record` (and the `ciqsim_shot`/`shots`/`record` MCP tools) now save the
   cropped watch face unless asked for `--framed` (`framed: true`), because the

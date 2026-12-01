@@ -1764,17 +1764,22 @@ class SimSession:
         return {"ok": True}
 
     def quit(self) -> dict:
-        """Close the simulator and leave it closed (the user hold's Stop mode).
+        """Close the simulator and leave it closed (the user hold's Stop mode,
+        `ciqkit sim quit`).
 
-        Killed the way ``restart`` kills it, minus the relaunch. ``current`` is
-        cleared whatever happens: an app we may or may not have killed is not
-        one any job can trust as its own, and a None here makes every later
-        screen chunk rewind to its LOAD. Every failure leaves as a SimError,
-        for the same scheduler-thread reason as ``restart``.
+        Killed the way ``restart`` kills it, minus the relaunch, and then
+        confirmed gone: ``{"ok", "was_running", "still_running"}``, ``ok``
+        false when a process outlived the kill. Not gated on the user hold:
+        closing is what a person taking the computer back asks for, never
+        automation driving it. ``current`` is cleared whatever happens: an app
+        we may or may not have killed is not one any job can trust as its own,
+        and a None here makes every later screen chunk rewind to its LOAD.
+        Every failure leaves as a SimError, for the same scheduler-thread
+        reason as ``restart``.
         """
         from ..capture import simctl     # not re-exported by screenshot_utils
         try:
-            was_running = simctl._quit_simulator()
+            r = simctl.quit_simulator()
         except Exception as exc:
             self.current = None
             raise SimError(f"closing the simulator failed: {exc}") from exc
@@ -1782,7 +1787,7 @@ class SimSession:
             self.current = None
             raise SimError("closing the simulator failed") from exc
         self.current = None
-        return {"ok": True, "was_running": was_running}
+        return {"ok": r["still_running"] is not True, **r}
 
 
 def _safe(fn, *a):
