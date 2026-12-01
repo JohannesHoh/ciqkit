@@ -37,6 +37,9 @@ class TkPanel:
         self._q: queue.Queue = queue.Queue()
         self.preview = (None, "looking...")
         self._open = False
+        # Set here, not on the Tk thread: a caller may look before that thread runs.
+        self.win = None
+        self.last_view = None       # what was drawn last; read by the tests
         threading.Thread(target=self._thread, daemon=True).start()
         threading.Thread(target=self._preview_loop, daemon=True).start()
 
@@ -50,7 +53,6 @@ class TkPanel:
         self.tk = tk
         self.root = tk.Tk()
         self.root.withdraw()
-        self.win = None
         self._photo = None
         self._poll()
         self.root.mainloop()
@@ -74,6 +76,7 @@ class TkPanel:
             self.win.destroy()
             self.win = None
         self._open = False
+        self.last_view = None
 
     def _show(self):
         tk = self.tk
@@ -154,6 +157,7 @@ class TkPanel:
     def _fill(self):
         st = dataclasses.replace(self.poller.state, now=time.time())
         v = panel.view(st)
+        self.last_view = v
         from PIL import ImageTk
         self._badge_img = ImageTk.PhotoImage(panel.draw_icon(v.kind, 40, fg=(0, 0, 0)))
         self.badge.configure(image=self._badge_img)

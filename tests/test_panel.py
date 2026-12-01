@@ -378,10 +378,11 @@ def test_windows_panel_opens_fills_and_closes():
     p = panel_win.TkPanel(poller, lambda a: None)
     p.open()
     deadline = time.time() + 10
-    while time.time() < deadline and (p.win is None or not p.headline.cget("text")):
+    # Only plain attributes from this thread: Tk widgets belong to the panel's.
+    while time.time() < deadline and p.last_view is None:
         time.sleep(0.1)
     assert p.win is not None
-    assert p.headline.cget("text") == "Broker not running"
+    assert p.last_view.headline == "Broker not running"
     p.open()                                    # a second click closes it
     deadline = time.time() + 5
     while time.time() < deadline and p.win is not None:
