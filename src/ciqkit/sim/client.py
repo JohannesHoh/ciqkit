@@ -1111,6 +1111,7 @@ def _peek_cmd(c: Client, args) -> int:
         # A broker from before `crop` ignores the ask and draws the display.
         r.setdefault("crop", "display")
     if not (r.get("ok") and png_b64):
+        _note_crash(r)
         print(json.dumps(r))
         return 1
     import base64
@@ -1118,6 +1119,20 @@ def _peek_cmd(c: Client, args) -> int:
     r["path"] = os.path.abspath(args.out)
     print(json.dumps(r))
     return 0
+
+
+def _note_crash(r: dict) -> None:
+    """A peek's "the simulator is not running" gains ``crashed_at`` (epoch s)
+    and ``crash_report`` when macOS filed a simulator crash report in the last
+    15 minutes: a viewer can then say it crashed, not that nobody started it.
+    Read here, in the CLI, so an old broker's reply gets it too. Minimised or
+    on another Space is a running simulator: no crash is named for that."""
+    if r.get("code") != proto.E_NO_SIMULATOR or "not running" not in str(r.get("reason", "")):
+        return
+    from .simport import recent_crash_at
+    hit = recent_crash_at()
+    if hit:
+        r["crash_report"], r["crashed_at"] = hit
 
 
 def _quit_cmd(c: Client, args) -> int:

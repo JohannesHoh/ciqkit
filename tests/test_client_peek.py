@@ -132,3 +132,35 @@ def test_trim_dark_chrome_crops_to_the_lit_part():
     assert (left, top, out.size) == (4, 2, (11, 7))
     blank = Image.new("RGB", (5, 5), (0, 0, 0))
     assert su._trim_dark_chrome(blank) == (blank, 0, 0)
+
+
+def test_not_running_names_a_recent_crash(tmp_path, monkeypatch, capsys, no_spawn):
+    from ciqkit.sim import simport
+    crash = ("/x/simulator-2026-12-01-143458.ips", 1796132098.0)
+    monkeypatch.setattr(simport, "recent_crash_at", lambda within_s=900: crash)
+    reason = ["the simulator is not running"]
+    monkeypatch.setattr(session_mod.su, "peek_window", lambda hwnd=None: (None, reason[0]))
+    out = tmp_path / "x.png"
+    assert client.main(["peek", "--out", str(out)]) == 1
+    r = _out(capsys)
+    assert r["code"] == proto.E_NO_SIMULATOR
+    assert r["crashed_at"] == crash[1] and r["crash_report"] == crash[0]
+    # A minimised simulator is running: an old crash report is not its story.
+    reason[0] = "the simulator window is not on screen (minimised or on another Space)"
+    assert client.main(["peek", "--out", str(out)]) == 1
+    assert "crashed_at" not in _out(capsys)
+    # No report in the window: nothing is added.
+    reason[0] = "the simulator is not running"
+    monkeypatch.setattr(simport, "recent_crash_at", lambda within_s=900: None)
+    assert client.main(["peek", "--out", str(out)]) == 1
+    assert "crashed_at" not in _out(capsys)
+
+
+def test_a_broker_reply_gets_the_crash_too(tmp_path, monkeypatch, capsys, no_spawn):
+    from ciqkit.sim import simport
+    monkeypatch.setattr(simport, "recent_crash_at", lambda within_s=900: ("/r.ips", 5.0))
+    monkeypatch.setattr(client.Client, "peek", lambda self, crop="display": proto.error_reply(
+        proto.E_NO_SIMULATOR, "no simulator window to look at: the simulator is not running",
+        reason="the simulator is not running", hold=None))
+    assert client.main(["peek", "--out", str(tmp_path / "x.png"), "--watch"]) == 1
+    assert _out(capsys)["crashed_at"] == 5.0

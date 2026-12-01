@@ -503,8 +503,10 @@ the reply without the image bytes:
 * With no broker it does not start one: it grabs in-process (`source: "direct"`;
   `--device` picks the display crop, default `venu3`).
 * No visible simulator window (not running, minimised, another Space):
-  `{ok: false, code: "no_simulator", reason}`. Exit 0 when a PNG was written, 1
-  otherwise.
+  `{ok: false, code: "no_simulator", reason}`. When it is not running and macOS
+  filed a simulator crash report in the last 15 minutes, the reply adds
+  `crashed_at` (epoch s) and `crash_report` (its path). Exit 0 when a PNG was
+  written, 1 otherwise.
 
 `ciqkit sim status --json` prints the status reply as JSON; each job carries
 `created`, `started` (epoch s), `running_s`, `owner` (`CIQKIT_SESSION_LABEL`) and

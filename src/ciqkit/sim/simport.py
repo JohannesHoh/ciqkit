@@ -144,10 +144,11 @@ def _sim_pids() -> list[int]:
     return [int(p) for p in out.split() if p.isdigit()]
 
 
-def _recent_crash(within_s: float = 900) -> str | None:
-    """Newest simulator crash report from the last `within_s` seconds. Dated
-    by the timestamp in the file NAME: macOS rewrites old reports' mtime
-    (a 09-25 report read as "crashed just now" on 09-28)."""
+def recent_crash_at(within_s: float = 900) -> tuple[str, float] | None:
+    """``(report path, epoch seconds)`` of the newest simulator crash report
+    from the last `within_s` seconds, else None. Dated by the timestamp in the
+    file NAME: macOS rewrites old reports' mtime (a 09-25 report read as
+    "crashed just now" on 09-28)."""
     if IS_WIN:
         return None   # Windows Error Reporting keeps no per-app report to point at
     newest, newest_t = None, 0.0
@@ -159,7 +160,13 @@ def _recent_crash(within_s: float = 900) -> str | None:
             continue
         if t > newest_t:
             newest, newest_t = path, t
-    return newest if newest and time.time() - newest_t < within_s else None
+    return (newest, newest_t) if newest and time.time() - newest_t < within_s else None
+
+
+def _recent_crash(within_s: float = 900) -> str | None:
+    """Newest simulator crash report from the last `within_s` seconds."""
+    hit = recent_crash_at(within_s)
+    return hit[0] if hit else None
 
 
 def status() -> Status:
