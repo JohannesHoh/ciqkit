@@ -1,5 +1,6 @@
 """The control panel's logic: what it shows, what each action does, when it leaves.
 No GUI: everything here is above ``panel.run()``."""
+import sys
 import time
 
 import pytest
@@ -238,3 +239,159 @@ def test_read_broker_never_spawns(monkeypatch):
 def test_cli_lists_panel():
     from ciqkit import cli
     assert "panel" in cli._COMMANDS
+
+
+# ── the big panel's view ─────────────────────────────────────────────────────
+def _texts(v):
+    return [r.text for r in v.jobs]
+
+
+def _btn(v, action):
+    return next(b for b in v.buttons if b.action == action)
+
+
+def test_view_busy():
+    broker = {"broker_uptime_s": 900, "jobs": [
+        {"state": "running", "label": "shots", "running_s": 130},
+        {"state": "queued", "label": "test"}]}
+    v = panel.view(_st(broker=broker, sim_pids=[1], sim_started=NOW - 60))
+    assert (v.kind, v.headline, v.detail) == ("busy", "Busy", "shots · 2 min")
+    assert _texts(v) == ["▶ shots · 2 min", "• test · queued"]
+    assert v.facts == ("Broker up 15 min", "Simulator open for 1 min")
+    assert v.primary is None
+    assert not _btn(v, "resume").enabled and not _btn(v, f"extend:{panel.EXTEND_S}").enabled
+    assert _btn(v, "stop").enabled
+
+
+def test_view_paused_counts_down_and_offers_resume():
+    v = panel.view(_st(hold=_timed(245, reason="call"),
+                       broker={"jobs": [{"state": "paused", "label": "shots"}]}))
+    assert v.headline == "Paused"
+    assert v.detail.startswith("resumes in 4:05 (at ") and v.detail.endswith("· call")
+    assert _texts(v) == ["‖ shots · held"]
+    assert v.primary == "resume" and _btn(v, f"extend:{panel.EXTEND_S}").enabled
+
+
+def test_view_stopped_and_off():
+    v = panel.view(_st(hold=holdlib.Hold(until=None, mode="stop", who="ci")))
+    assert v.headline == "Stopped" and "by ci" in v.detail
+    assert not _btn(v, "stop").enabled and v.primary == "resume"
+    off = panel.view(_st(sim_pids=[]))
+    assert off.headline == "Broker not running" and off.facts == ("Simulator closed",)
+    assert off.jobs == ()
+
+
+def test_view_caps_the_job_list():
+    jobs = [{"state": "queued", "label": f"j{i}"} for i in range(9)]
+    v = panel.view(_st(broker={"jobs": jobs}))
+    assert len(v.jobs) == 7 and v.jobs[-1] == panel.JobRow("and 3 more")
+
+
+def test_view_says_how_long_a_job_has_waited():
+    v = panel.view(_st(broker={"jobs": [{"state": "queued", "label": "t",
+                                         "created": NOW - 125}]}))
+    assert _texts(v) == ["• t · queued 2 min"]
+
+
+def test_view_names_each_jobs_session_and_links_it():
+    jobs = [{"state": "running", "label": "a", "client_pid": 11, "running_s": 5},
+            {"state": "queued", "label": "b", "client_pid": 12},
+            {"state": "queued", "label": "c", "client_pid": 13, "owner": "lane-2"},
+            {"state": "queued", "label": "d"}]
+    origins = {
+        11: panel.Origin(11, "ciqkit", "Claude session fae518cc",
+                         url="http://127.0.0.1:8770/#a=fae518cc"),
+        12: panel.Origin(12, "watchface", "Terminal", app_pid=500),
+        13: panel.Origin(13, "x")}
+    v = panel.view(_st(broker={"jobs": jobs}, origins=origins))
+    assert [(r.who, r.link) for r in v.jobs] == [
+        ("ciqkit · Claude session fae518cc", ("Open session", "open:11")),
+        ("watchface · Terminal", ("Show terminal", "open:12")),
+        ("x · lane-2", None),
+        ("", None)]
+    # not looked up yet: the pid alone, never a dead link
+    v = panel.view(_st(broker={"jobs": jobs[:1]}))
+    assert v.jobs[0].who == "pid 11" and v.jobs[0].link is None
+
+
+def test_origin_mac_finds_the_waterplane_session(monkeypatch):
+    tree = {40: (30, "/usr/bin/python3"), 30: (20, "/bin/zsh"),
+            20: (10, "claude"), 10: (1, "tmux")}
+    envs = {20: {"WATERPLANE_SESSION_ID": "fae518cc",
+                 "WATERPLANE_API": "http://127.0.0.1:8770"}}
+
+    def run(argv):
+        if argv[0] == "ps" and "ppid=,comm=" in argv:
+            pp, comm = tree[int(argv[-1])]
+            return f"{pp} {comm}\n"
+        if argv[0] == "lsof":
+            return "p40\nfcwd\nn/Users/me/dev/ciqkit\n"
+        return ""
+    monkeypatch.setattr(panel, "_run", run)
+    monkeypatch.setattr(panel, "_env_of", lambda p: envs.get(p, {}))
+    o = panel._origin_mac(40)
+    assert o == panel.Origin(40, "ciqkit", "Claude session fae518cc",
+                             url="http://127.0.0.1:8770/#a=fae518cc")
+    # a remote API address is not opened from here
+    envs[20]["WATERPLANE_API"] = "https://example.net"
+    assert panel._origin_mac(40).url is None
+
+
+def test_origin_mac_names_the_terminal_app(monkeypatch):
+    tree = {40: (30, "/bin/zsh"), 30: (20, "login"),
+            20: (1, "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal")}
+    monkeypatch.setattr(panel, "_run", lambda argv: (
+        "{} {}\n".format(*tree[int(argv[-1])]) if argv[0] == "ps" else ""))
+    monkeypatch.setattr(panel, "_env_of", lambda p: {})
+    assert panel._origin_mac(40) == panel.Origin(40, "", "Terminal", app_pid=20)
+
+
+def test_poller_looks_each_submitter_up_once(monkeypatch):
+    seen = []
+    monkeypatch.setattr(panel, "read_origin", lambda pid: seen.append(pid) or panel.Origin(pid))
+    poller = panel._Poller(auto=False)
+    b = {"jobs": [{"state": "queued", "client_pid": 7}, {"state": "done", "client_pid": 8}]}
+    assert set(poller._origins(b)) == {7}
+    poller._origins(b)
+    assert seen == [7]
+    assert poller._origins({"jobs": []}) == {}
+
+
+def test_every_view_button_is_an_action_apply_knows():
+    v = panel.view(_st(hold=_timed()))
+    verbs = {b.action.partition(":")[0] for b in v.buttons}
+    assert verbs <= {"pause", "extend", "stop", "resume"}
+
+
+def test_fmt_clock():
+    assert panel.fmt_clock(245) == "4:05"
+    assert panel.fmt_clock(3725) == "1:02:05"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the tkinter panel is the Windows one")
+def test_windows_panel_opens_fills_and_closes():
+    pytest.importorskip("tkinter")
+    pytest.importorskip("PIL")
+    from ciqkit import panel_win
+    poller = panel._Poller(auto=False)
+    poller.tick()
+    p = panel_win.TkPanel(poller, lambda a: None)
+    p.open()
+    deadline = time.time() + 10
+    while time.time() < deadline and (p.win is None or not p.headline.cget("text")):
+        time.sleep(0.1)
+    assert p.win is not None
+    assert p.headline.cget("text") == "Broker not running"
+    p.open()                                    # a second click closes it
+    deadline = time.time() + 5
+    while time.time() < deadline and p.win is not None:
+        time.sleep(0.1)
+    assert p.win is None
+
+
+def test_mac_panel_class_builds():
+    # PyObjC checks every method of an NSObject subclass when the class is made:
+    # a helper not marked python_method fails right here, at import.
+    pytest.importorskip("AppKit")
+    from ciqkit import panel_mac
+    assert panel_mac.PanelController.alloc() is not None

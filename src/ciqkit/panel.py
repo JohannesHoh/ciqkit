@@ -51,6 +51,34 @@ class State:
     sim_pids: list | None = None        # None = could not tell
     sim_started: float | None = None    # epoch, oldest simulator process
     hold_error: str | None = None
+    origins: dict = field(default_factory=dict)     # client_pid -> Origin
+
+
+@dataclass(frozen=True)
+class Origin:
+    """Where a job came from: the session or shell of the process that submitted it."""
+    pid: int
+    where: str = ""                 # the submitter's directory, last part (the repo)
+    via: str = ""                   # "Claude session fae518cc", "Terminal", ...
+    url: str | None = None          # a page showing that session (waterplane)
+    app_pid: int | None = None      # the GUI app holding that shell, to bring forward
+    tmux: tuple | None = None       # (socket, pane) when the shell is in tmux
+
+    def link(self) -> tuple[str, str] | None:
+        """(button label, action) or None when there is nothing to open."""
+        if self.url:
+            return "Open session", f"open:{self.pid}"
+        if self.app_pid:
+            return "Show terminal", f"open:{self.pid}"
+        return None
+
+
+@dataclass(frozen=True)
+class JobRow:
+    """One line of the panel's job list."""
+    text: str                       # "▶ shots · 2 min"
+    who: str = ""                   # "ciqkit · Claude session fae518cc"
+    link: tuple | None = None       # (label, action) or None
 
 
 @dataclass(frozen=True)
@@ -170,6 +198,104 @@ def menu_model(st: State) -> list[Item | None]:
     return items
 
 
+@dataclass(frozen=True)
+class View:
+    """What the big panel (the window under the icon) shows. Pure, like the menu."""
+    kind: str
+    headline: str               # Busy / Idle / Paused / Stopped / Broker not running
+    detail: str                 # the one line under it
+    jobs: tuple                 # JobRows, one per live job
+    facts: tuple                # broker and simulator uptime
+    buttons: tuple              # Items, in the panel's order
+    primary: str | None         # the action drawn as the default button
+
+
+_HEADLINES = {"busy": "Busy", "idle": "Idle", "off": "Broker not running",
+              "held": "Paused", "stopped": "Stopped"}
+_JOB_MARK = {"running": "\u25b6", "queued": "\u2022", "paused": "\u2016"}
+
+
+def view(st: State) -> View:
+    k = kind(st)
+    h = st.hold
+    live = _live_jobs(st.broker) if st.broker is not None else []
+    running = [j for j in live if j.get("state") == "running"]
+    if k == "held":
+        if h.indefinite:
+            detail = "until you resume"
+        else:
+            detail = (f"resumes in {fmt_clock(h.resume_in_s(st.now) or 0.0)} "
+                      f"(at {time.strftime('%H:%M', time.localtime(h.until))})")
+    elif k == "stopped":
+        detail = "jobs cancelled; the simulator stays off until you resume"
+    elif running:
+        took = running[0].get("running_s")
+        detail = _job_name(running[0]) + (f" \u00b7 {fmt_dur(took)}" if took is not None else "")
+    elif k == "idle":
+        detail = "nothing to do"
+    else:
+        detail = "a pause still works: it applies when a broker starts"
+    if h is not None and h.who not in ("user", "panel"):
+        detail += f" \u00b7 by {h.who}"
+    if h is not None and h.reason:
+        detail += f" \u00b7 {h.reason[:40]}"
+    jobs = []
+    for j in live[:6]:
+        state = j.get("state", "?")
+        word = "held" if (h is not None and state != "running") else state
+        took = j.get("running_s") if state == "running" else None
+        mark = _JOB_MARK.get(state, "\u2022")
+        if took is None and state != "running" and j.get("created"):
+            word += f" {fmt_dur(max(0.0, st.now - j['created']))}"
+        text = f"{mark} {_job_name(j)} \u00b7 " + (fmt_dur(took) if took is not None else word)
+        jobs.append(JobRow(text, *_who(j, st.origins)))
+    if len(live) > 6:
+        jobs.append(JobRow(f"and {len(live) - 6} more"))
+    facts = []
+    if st.hold_error:
+        facts.append(f"Hold file: {st.hold_error[:60]}")
+    if st.broker is not None and st.broker.get("broker_uptime_s") is not None:
+        facts.append(f"Broker up {fmt_dur(st.broker['broker_uptime_s'])}")
+    if st.sim_pids:
+        facts.append("Simulator open" + ("" if st.sim_started is None
+                                         else f" for {fmt_dur(st.now - st.sim_started)}"))
+    elif st.sim_pids == []:
+        facts.append("Simulator closed")
+    timed = h is not None and h.mode == "pause" and not h.indefinite
+    buttons = (
+        Item("Resume", "resume", enabled=h is not None),
+        Item(f"+{EXTEND_S // 60} min", f"extend:{EXTEND_S}", enabled=timed),
+        Item("5 min", "pause:300"), Item("15 min", "pause:900"), Item("1 hour", "pause:3600"),
+        Item("Until I resume", "pause:indefinite",
+             enabled=not (h is not None and h.mode == "pause" and h.indefinite)),
+        Item("For or until\u2026", "pause:ask"),
+        Item("Stop simulator", "stop", enabled=not (h is not None and h.mode == "stop")),
+    )
+    return View(kind=k, headline=_HEADLINES[k], detail=detail, jobs=tuple(jobs),
+                facts=tuple(facts), buttons=buttons,
+                primary="resume" if h is not None else None)
+
+
+def _who(j: dict, origins: dict) -> tuple[str, tuple | None]:
+    """The job's submitter for the list: its repo and session, and what opens it."""
+    pid = j.get("client_pid")
+    o = origins.get(pid) if pid else None
+    if o is None:
+        bits = [str(j["owner"])] if j.get("owner") else []
+        if pid:
+            bits.append(f"pid {pid}")
+        return " \u00b7 ".join(bits), None
+    bits = [b for b in (o.where, o.via or (str(j.get("owner") or "") or f"pid {pid}")) if b]
+    return " \u00b7 ".join(bits), o.link()
+
+
+def fmt_clock(s: float) -> str:
+    """A countdown inside the panel, where "resumes in" says what it is: 4:07."""
+    s = max(0, int(round(s)))
+    h, rem = divmod(s, 3600)
+    return f"{h}:{rem // 60:02d}:{rem % 60:02d}" if h else f"{rem // 60}:{rem % 60:02d}"
+
+
 def bar_title(st: State) -> str:
     """Text beside the macOS menu-bar icon. Never empty: a bare 18 px icon among a
     dozen others is easy to miss. A timed pause shows its countdown."""
@@ -235,6 +361,33 @@ def read_broker() -> dict | None:
         return None
 
 
+def read_preview() -> tuple[bytes | None, str]:
+    """The watch as the simulator shows it now: (PNG bytes, "") or (None, why).
+    Through the broker's PEEK when one runs (it may hold the Screen Recording
+    grant through ciqkit.app); otherwise one passive grab here, as `sim peek`
+    does. Read-only either way, so a hold does not stop it."""
+    import base64
+    try:
+        from .sim.client import BrokerNotRunning, Client, _peek_direct
+    except Exception as exc:
+        return None, f"preview needs the sim extra ({exc})"
+    try:
+        r = Client(autospawn=False).peek("watch")
+    except BrokerNotRunning:
+        r = _peek_direct(None, "watch")
+    except Exception as exc:
+        return None, str(exc)
+    b64 = r.get("png_b64")
+    if r.get("ok") and b64:
+        return base64.b64decode(b64), ""
+    if r.get("screen_recording") is False:
+        return None, "no preview: this process may not record the screen"
+    code = r.get("code") or ""
+    if code == "no_simulator":
+        return None, "no simulator open"
+    return None, str(r.get("error") or code or "no preview")[:80]
+
+
 def read_simulator() -> tuple[list | None, float | None]:
     """This user's simulator processes and when the oldest started, from the
     process table (no window lookup, so no Accessibility grant is needed)."""
@@ -274,6 +427,130 @@ def _etime_s(text: str) -> float | None:
         return (int(days) if days else 0) * 86400 + h * 3600 + m * 60 + s
     except ValueError:
         return None
+
+
+# Terminal and editor apps a shell runs in, by executable name (Windows), so the
+# list can say "Windows Terminal" there. macOS finds any .app on the way up.
+_WIN_HOSTS = {"windowsterminal.exe": "Windows Terminal", "code.exe": "VS Code",
+              "conhost.exe": "Console", "pycharm64.exe": "PyCharm"}
+_MAX_DEPTH = 16
+
+
+def read_origin(pid: int) -> Origin:
+    """Who submitted a job, from the process tree above ``client_pid``: the
+    directory it ran in, a waterplane session it belongs to (and that session's
+    page), else the terminal app it runs in. Best effort and read-only; a part it
+    cannot tell is left empty."""
+    try:
+        if sys.platform == "darwin":
+            return _origin_mac(pid)
+        if sys.platform == "win32":
+            return _origin_win(pid)
+    except Exception as exc:
+        log.debug("origin of %s: %s", pid, exc)
+    return Origin(pid)
+
+
+def _run(argv: list) -> str:
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=5)
+    return r.stdout if r.returncode == 0 else ""
+
+
+def _env_of(pid: int) -> dict:
+    """A process's environment as it started (``ps -E``; own processes only)."""
+    out = _run(["ps", "-wwE", "-o", "command=", "-p", str(pid)])
+    return dict(t.split("=", 1) for t in out.split() if "=" in t and t[0].isupper())
+
+
+def _origin_mac(pid: int) -> Origin:
+    chain = []              # (pid, comm) from the submitter up
+    p = pid
+    while p > 1 and len(chain) < _MAX_DEPTH:
+        line = _run(["ps", "-o", "ppid=,comm=", "-p", str(p)]).strip()
+        if not line:
+            break
+        ppid, _, comm = line.partition(" ")
+        chain.append((p, comm.strip()))
+        p = int(ppid)
+    if not chain:
+        return Origin(pid)
+    cwd = _run(["lsof", "-a", "-d", "cwd", "-p", str(pid), "-Fn"])
+    where = next((os.path.basename(x[1:].rstrip("/")) for x in cwd.splitlines()
+                  if x.startswith("n")), "")
+    env: dict = {}
+    for p, _comm in chain:
+        for k, v in _env_of(p).items():
+            env.setdefault(k, v)
+        if "WATERPLANE_SESSION_ID" in env:
+            break
+    sid, api = env.get("WATERPLANE_SESSION_ID"), env.get("WATERPLANE_API")
+    if sid and api and api.startswith(("http://127.0.0.1", "http://localhost")):
+        # waterplane's web app opens a session from the hash (#a=<id>)
+        return Origin(pid, where, f"Claude session {sid}", url=f"{api.rstrip('/')}/#a={sid}")
+    # The app's own process, not a helper bundle inside it (VS Code's terminals
+    # hang off "Code Helper.app", which cannot be brought forward).
+    apps = [(p, c) for p, c in chain if ".app/Contents/MacOS/" in c]
+    app = next((a for a in apps if a[1].count(".app/") == 1), apps[-1] if apps else None)
+    tmux = None
+    if env.get("TMUX") and env.get("TMUX_PANE"):
+        sock = env["TMUX"].split(",")[0]
+        tmux = (sock, env["TMUX_PANE"])
+        if app is None:     # a tmux server hangs off launchd: find the app via its client
+            sess = _run(["tmux", "-S", sock, "display", "-p", "-t", tmux[1],
+                         "#{session_name}"]).strip()
+            clients = _run(["tmux", "-S", sock, "list-clients", "-t", sess,
+                            "-F", "#{client_pid}"]).split() if sess else []
+            if clients:
+                up = _origin_mac(int(clients[0]))
+                app = (up.app_pid, up.via) if up.app_pid else None
+    claude = any(os.path.basename(c) == "claude" for _p, c in chain)
+    if app is not None:
+        name = app[1] if not app[1].startswith("/") else \
+            app[1].split(".app/")[0].rsplit("/", 1)[-1]
+        via = f"Claude Code in {name}" if claude else name
+        return Origin(pid, where, via, app_pid=app[0], tmux=tmux)
+    return Origin(pid, where, "Claude Code" if claude else "", tmux=tmux)
+
+
+def _origin_win(pid: int) -> Origin:
+    from . import _winapi
+    parent = {p: (pp, exe) for p, pp, exe in _winapi.processes()}
+    p, via, seen = pid, "", set()
+    while p in parent and p not in seen and len(seen) < _MAX_DEPTH:
+        seen.add(p)
+        pp, exe = parent[p]
+        if exe.lower() in _WIN_HOSTS:
+            via = _WIN_HOSTS[exe.lower()]
+            break
+        p = pp
+    return Origin(pid, "", via)
+
+
+def open_origin(o: Origin) -> bool:
+    """Show where a job came from: its session's page, or bring its terminal
+    forward (and its tmux pane to the front of its window)."""
+    try:
+        if o.url:
+            if sys.platform == "win32":
+                os.startfile(o.url)     # noqa: S606 -- a local http URL we built
+            else:
+                subprocess.run(["open", o.url], timeout=10, check=False)
+            return True
+        if o.tmux:
+            sock, pane = o.tmux
+            subprocess.run(["tmux", "-S", sock, "select-window", "-t", pane], timeout=5,
+                           capture_output=True, check=False)
+            subprocess.run(["tmux", "-S", sock, "select-pane", "-t", pane], timeout=5,
+                           capture_output=True, check=False)
+        if o.app_pid and sys.platform == "darwin":
+            import AppKit
+            app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(o.app_pid)
+            if app is not None:
+                return bool(app.activateWithOptions_(
+                    AppKit.NSApplicationActivateIgnoringOtherApps))
+    except Exception as exc:
+        log.warning("could not open where job came from: %s", exc)
+    return False
 
 
 # ── doing ─────────────────────────────────────────────────────────────────────
@@ -464,6 +741,7 @@ class _Poller:
     state: State = field(default_factory=lambda: State(now=time.time()))
     _broker_at: float = 0.0
     _sim_at: float = 0.0
+    _origin_cache: dict = field(default_factory=dict)
 
     def tick(self) -> State:
         now = time.time()
@@ -473,20 +751,45 @@ class _Poller:
             broker, self._broker_at = read_broker(), now
         if now - self._sim_at >= SIM_POLL_S:
             (pids, started), self._sim_at = read_simulator(), now
+        origins = self._origins(broker)
         self.state = State(now=now, hold=h, broker=broker, sim_pids=pids,
-                           sim_started=started, hold_error=err)
+                           sim_started=started, hold_error=err, origins=origins)
         return self.state
+
+    def _origins(self, broker: dict | None) -> dict:
+        """Each live job's submitter, looked up once per pid (a process tree
+        does not change under a running pid)."""
+        pids = {j.get("client_pid") for j in _live_jobs(broker or {})} - {None}
+        for gone in set(self._origin_cache) - pids:
+            del self._origin_cache[gone]
+        for pid in pids - set(self._origin_cache):
+            self._origin_cache[pid] = read_origin(pid)
+        return dict(self._origin_cache)
+
+
+def _gui_module() -> str:
+    """What draws the panel here: AppKit (PyObjC) on macOS, pystray elsewhere."""
+    return "AppKit" if sys.platform == "darwin" else "pystray"
 
 
 def run(auto: bool) -> int:
-    import pystray
-
     lock = _take_singleton()
     if lock is None:
         log.info("a panel is already running")
         return 0
+    if sys.platform == "darwin":
+        # The kernel drops the lock when this process ends (terminate exits).
+        from . import panel_mac
+        return panel_mac.run(auto)
+    import pystray
     poller = _Poller(auto=auto)
     st = poller.tick()
+    big = None
+    try:
+        from .panel_win import TkPanel
+        big = TkPanel(poller, lambda a: act(a))
+    except Exception as exc:     # no tkinter: the tray menu alone still does it all
+        log.info("no panel window (%s); the tray menu has every action", exc)
     on_mac = sys.platform == "darwin"
     shown: dict = {"menu": None, "kind": None, "title": None, "tip": None}
     stop = threading.Event()
@@ -520,7 +823,9 @@ def run(auto: bool) -> int:
         threading.Thread(target=work, daemon=True).start()
 
     def build_menu(model):
-        out = []
+        # The default item is what a left click on the tray icon runs.
+        out = ([pystray.MenuItem("Open panel", lambda _i, _m: big.open(), default=True),
+                pystray.Menu.SEPARATOR] if big is not None else [])
         for it in model:
             if it is None:
                 out.append(pystray.Menu.SEPARATOR)
@@ -610,7 +915,7 @@ def autostart_enabled() -> bool:
     if sys.platform not in ("darwin", "win32"):
         return False
     import importlib.util
-    return importlib.util.find_spec("pystray") is not None
+    return importlib.util.find_spec(_gui_module()) is not None
 
 
 def spawn(auto: bool = True, log_path: str | None = None) -> bool:
@@ -650,7 +955,7 @@ def main(argv=None) -> int:
               "`ciqkit resume`", file=sys.stderr)
         return 1
     import importlib.util
-    if importlib.util.find_spec("pystray") is None:
+    if importlib.util.find_spec(_gui_module()) is None:
         print('error: the panel needs the panel extra:  pip install "ciqkit[panel]"',
               file=sys.stderr)
         return 1

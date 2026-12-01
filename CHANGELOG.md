@@ -23,6 +23,10 @@ has, install from a clone (`pip install -e ".[sim]"`).
   It shows what runs and for how long, and has Pause 5 / 15 / 60 minutes, Pause for or
   until..., Pause until I resume, Add 5 minutes, Stop simulator and Resume. It writes
   the same hold as `ciqkit hold`, and leaves when the broker is gone unless a hold is on.
+  A click on the icon opens a panel under it: the state in large type, a live look at
+  the watch, the jobs and big Resume / Pause / Stop buttons (native AppKit on macOS,
+  tkinter on Windows). Each job names the session or shell that submitted it, with
+  Open session (waterplane) or Show terminal.
 * The user hold: `ciqkit hold 10m | --until HH:MM | --indefinite | --extend 15m |
   --stop`, `ciqkit hold status`, `ciqkit resume`. The broker stops at the next chunk
   boundary and keeps the queue; Stop cancels jobs with `user_stopped` and closes the

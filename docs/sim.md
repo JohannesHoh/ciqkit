@@ -463,15 +463,28 @@ with the same controls, for when no terminal is at hand. The broker starts it
 when it starts (`CIQKIT_PANEL=0` turns that off); `ciqkit panel` starts it by
 hand.
 
+* **The panel**: a click on the icon (a left click on Windows) opens it below
+  the icon (above the tray on Windows): the state in large type with its detail
+  (the running job and for how long, or "resumes in 4:05 (at 14:20)"), a live
+  look at the watch refreshed every 2 s while it is open, the jobs, and big
+  buttons. Each job says how long it has run or waited and where it came from:
+  the submitter's directory and its session, read from the process tree above
+  the job's `client_pid` (macOS; Windows names the terminal app only). A job
+  from a waterplane session gets **Open session**, which opens that session in
+  waterplane's local web app; one from a terminal gets **Show terminal**, which
+  brings that app forward (and selects its tmux pane). The other
+  buttons: Resume and +5 min while paused, Pause 5 min / 15 min / 1 hour / Until
+  I resume / For or until..., and a red Stop simulator. A click outside or Esc
+  closes it. The look at the watch is the passive `sim peek`: through the
+  broker when one runs, otherwise a grab by the panel itself, which on macOS
+  needs its own Screen Recording permission.
 * **The icon**: a watch outline in the colour of the icons beside it, with a
   state badge: green dot while a job runs, amber pause bars while paused, red
   square while stopped, no badge while idle, faded when no broker runs. On
   macOS a label beside it reads `ciq`, `ciq 14m` during a timed pause, `ciq
   paused` or `ciq stopped`.
-* **The menu**: what runs and for how long, how many jobs wait, how long the
-  broker and the simulator have been up; then Pause 5 minutes / 15 minutes /
-  1 hour, *Pause for or until...* (type `20m`, `45` minutes or `14:30`), Pause
-  until I resume, Add 5 minutes, Stop simulator, Resume, Hide panel.
+* **The menu** (right click on Windows, where the panel's window needs tkinter):
+  the same actions as a plain menu.
 * It only writes the hold file, so it, `ciqkit hold` and any other viewer
   always agree. Stop with no broker running closes the simulator itself.
 * Started by the broker, it leaves a minute after the broker is gone, but

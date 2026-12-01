@@ -103,9 +103,10 @@ cli.py  ──►  sim/client.py ──sim/transport.py (JSON lines)──►  s
 * **`hold.py`** — the user hold (`ciqkit hold` / `resume`): a JSON file in the runtime
   dir. Stdlib-only and outside `sim/`, like `sdk.py`, because the broker, `leases.py`
   and the capture layer all read it.
-* **`panel.py`** — `ciqkit panel`, the menu-bar/tray front-end to the hold (pystray, the
+* **`panel.py`** — `ciqkit panel`, the menu-bar/tray front-end to the hold (AppKit / pystray, the
   `panel` extra). It only writes the hold file and reads STATUS without autospawning;
-  the broker spawns it at start. Its logic is pure and tested; only `run()` touches a GUI.
+  the broker spawns it at start. Its logic (`view()`, `menu_model()`) is pure and tested;
+  `panel_mac.py` (AppKit popover) and `panel_win.py` (tkinter) only lay that out.
 * **`_compat.py` / `_winapi.py`** — every primitive POSIX and Windows spell
   differently lives here: pid liveness (**never `os.kill(pid, 0)`** — on
   Windows 0 is CTRL_C_EVENT: dead pids read alive and the caller gets Ctrl+C),
