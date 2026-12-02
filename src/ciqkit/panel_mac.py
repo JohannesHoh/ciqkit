@@ -344,7 +344,11 @@ class PanelController(NSObject):
             o = self.poller.state.origins.get(int(action[5:]))
             self.pop.performClose_(sender)
             if o is not None:
-                threading.Thread(target=panel.open_origin, args=(o,), daemon=True).start()
+                def go():
+                    log.info("%s -> %s", action, o.url or f"app pid {o.app_pid}")
+                    if not panel.open_origin(o):
+                        log.warning("%s: nothing opened", action)
+                threading.Thread(target=go, daemon=True).start()
             return
         answer = None
         if action == "pause:ask":
