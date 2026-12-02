@@ -344,7 +344,7 @@ class _SimWindow:
     __slots__ = ("left", "top", "width", "height",
                  "content_left", "content_top", "content_w", "content_h",
                  "retina_scale", "geometry_captured", "display_box",
-                 "occluded_by", "grab_mode")
+                 "occluded_by", "grab_mode", "title")
 
     def __init__(self, left: int, top: int, width: int, height: int):
         self.left = left
@@ -363,6 +363,7 @@ class _SimWindow:
         self.display_box = None
         self.occluded_by = []    # covers seen at the last grab (see capture_window)
         self.grab_mode = None    # "window" | "region" | "screencapture"
+        self.title = ""          # the window's title when found: names the loaded device
 
     def rect(self):
         return (self.left, self.top, self.width, self.height)
@@ -470,6 +471,7 @@ if IS_WIN:
         r = _win_rect(h)
         w = _WinWindow(h, _win_pid(h), r.left, r.top, r.right - r.left,
                        r.bottom - r.top)
+        w.title = _win_text(h)
         _restore_geometry(w)
         return w
 
@@ -1012,6 +1014,7 @@ def find_sim_window():
         if dev is None:
             return None
         w = _MacWindow(dev.x, dev.y, dev.w, dev.h)
+        w.title = dev.name
         # Callers rebuild this handle before every gesture; without this the
         # last capture's geometry would be discarded each time and every tap
         # would ignore the chrome offset. Only re-attached if the window has
@@ -1614,7 +1617,7 @@ def peek_window(hwnd=None):
             return None, "the simulator window could not be read (PrintWindow failed)"
         if img.width <= 1 or img.height <= 1:
             return None, "the simulator window has no size"
-        return img, ""
+        return tag_device(img, hwnd), ""
     if IS_MAC:
         if hwnd is None:
             hwnd = find_sim_window()    # System Events listing: read-only
@@ -1642,8 +1645,19 @@ def peek_window(hwnd=None):
         # Not recorded as capture geometry (_remember_geometry): a peek must
         # not change what the next gesture is aimed by.
         content, _l, _t = _trim_dark_chrome(img)
-        return content, ""
+        return tag_device(content, hwnd), ""
     return None, "peeking is supported on macOS and Windows only"
+
+
+def tag_device(img, hwnd):
+    """``img`` with ``info["ciq_device_name"]``: the watch model the window's
+    title named when it was found (see simwindows.device_name_from_title), so
+    the name travels with the frame through the broker's cache. Untouched when
+    the title names none."""
+    name = _sw.device_name_from_title(getattr(hwnd, "title", "") or "")
+    if img is not None and name:
+        img.info["ciq_device_name"] = name
+    return img
 
 
 # ---------------------------------------------------------------------------

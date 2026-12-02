@@ -137,6 +137,12 @@ class _QuitRequest:
         self.result = None
 
 
+def _device_name(img):
+    """The watch model the frame was grabbed from (screenshot_utils.tag_device), or None."""
+    info = getattr(img, "info", None)
+    return info.get("ciq_device_name") if isinstance(info, dict) else None
+
+
 class _PeekRequest:
     """One pending passive grab; every PEEK arriving before it is done shares it."""
 
@@ -906,6 +912,7 @@ class Broker:
                 "crop": used,
                 "captured_at": entry["captured_at"], "age_s": round(age, 2),
                 "stale": age >= PEEK_FRESH_S, "source": source,
+                "device_name": _device_name(entry["raw"]),
                 "running_job": running, "hold": h.to_dict() if h is not None else None}
 
     def _run_chunk(self, job: Job, chunk: Chunk):

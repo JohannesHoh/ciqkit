@@ -1274,7 +1274,9 @@ def _peek_direct(device: str | None, crop: str = "display") -> dict:
         # Only the crop reads this: the device whose art to measure.
         s.current = (None, device or proto.DEFAULT_DEVICE)
         img, reason = s.peek_raw()
+        device_name = None
         if img is not None:
+            device_name = (getattr(img, "info", None) or {}).get("ciq_device_name")
             img, used = s.peek_view(img, crop)
     except ImportError as exc:
         return proto.error_reply(proto.E_INTERNAL, f"peek needs the sim extra "
@@ -1296,7 +1298,7 @@ def _peek_direct(device: str | None, crop: str = "display") -> dict:
     return {"ok": True, "png_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
             "crop": used, "captured_at": time.time(),
             "age_s": 0.0, "stale": False, "source": "direct",
-            "running_job": None, "hold": hd}
+            "device_name": device_name, "running_job": None, "hold": hd}
 
 
 def _restore() -> int:

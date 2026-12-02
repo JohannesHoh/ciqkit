@@ -209,6 +209,7 @@ class SimSession:
                                             refocus=refocus)
         except su.OccludedError as exc:
             raise SimError(str(exc)) from exc
+        su.tag_device(img, self._hwnd)
         self.last_frame = (img, time.time())
         return img
 

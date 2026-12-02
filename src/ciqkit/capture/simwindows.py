@@ -50,6 +50,22 @@ class Win:
         return self.subrole in _DIALOG_SUBROLES or "OK" in self.buttons
 
 
+def device_name_from_title(title: str) -> str | None:
+    """The watch model the simulator shows, from its device window's title:
+    ``"CIQ Simulator - Venu® Sq (3.3.6)"`` is ``"Venu Sq"``. The simulator
+    names the device it has loaded there however it was loaded (a ciqkit job,
+    a person's Run in VS Code), so a viewer can say which watch it is looking
+    at. Trademark signs and the trailing version are dropped. None for a title
+    without the prefix or with nothing after it (no device loaded yet)."""
+    t = (title or "").strip()
+    if not t.startswith(DEVICE_TITLE_PREFIX):
+        return None
+    t = t[len(DEVICE_TITLE_PREFIX):].strip().lstrip("-\u2013\u2014:").strip()
+    t = re.sub(r"\s*\([\d.]+\)\s*$", "", t)
+    t = re.sub(r"\s+", " ", re.sub("[\u00ae\u2122]", "", t)).strip()
+    return t or None
+
+
 def parse_windows(text: str) -> list[Win]:
     """One window per line: ``name FS subrole FS x FS y FS w FS h FS btn,btn``."""
     out = []
