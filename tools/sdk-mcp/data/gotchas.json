@@ -891,5 +891,26 @@
     "codeWrong": "function onSelect() {\n    var view = WatchUi.getCurrentView()[0];   // API 3.4.0+\n    (view as HelpView).nextPage();\n    return true;\n}",
     "codeCorrect": "function initialize(view as HelpView) { BehaviorDelegate.initialize(); _view = view; }\nfunction onSelect() { _view.nextPage(); WatchUi.requestUpdate(); return true; }\n// caller: var v = new HelpView(); WatchUi.pushView(v, new HelpDelegate(v), WatchUi.SLIDE_UP);\n// 3.4+ calls behind a has-check: if (WatchUi has :showToast) { WatchUi.showToast(msg, null); }",
     "source": "Field use, 2026-10: two watch apps with minApiLevel 3.2.0 shared this help-screen delegate; on the fr945 (API 3.3.1) every page turn died with 'Symbol Not Found', reproduced in the Connect IQ simulator (SDK 9.1.0) for one of them. monkeyc -d fr945 -w built the unfixed code at -l 0, 1 and 2 with no mention of the call (-l 3 failed on unrelated strict-typing errors, none about it). SDK API docs: getCurrentView and showToast are since 3.4.0."
+  },
+  {
+    "id": "gotcha-057",
+    "title": "System.getTimer() is negative after ~24.8 days of uptime: a fixed 'long ago' seed or a raw compare blocks a debounce or a retry for weeks",
+    "api": "System",
+    "tags": [
+      "getTimer",
+      "timer",
+      "debounce",
+      "overflow",
+      "wrap",
+      "uptime",
+      "simulator-gap",
+      "menu"
+    ],
+    "severity": "high",
+    "wrong": "Treating System.getTimer() as a positive, ever-growing count. It returns a Lang.Number, a signed 32-bit millisecond count since the watch booted, so it passes +2^31 and turns NEGATIVE after about 24.8 days without a reboot (it is positive again ~24.8 days later). Three patterns break then: a debounce seeded with a fixed 'long ago' value (var _menuAt = -10000; ... if (now - _menuAt < 700) { return; }) makes every press look like a repeat; a raw compare against a 0 seed (if (now < _nextAt) { return; }) blocks a retry or request until the count is positive again; an 'is set' test such as _sentAt >= 0 reads a real negative stamp as unset. The Connect IQ simulator restarts the count near 0 on every launch, so no simulator run, screenshot or unit test against the real timer ever reaches the failing case.",
+    "correct": "Keep 'never' as null (or a separate Boolean), never as a number, and compare only DIFFERENCES: now - last < ms, until - now > 0. Lang.Number arithmetic wraps at 32 bits, so a difference stays right across the wrap as long as the interval is under ~24.8 days. To test it, read the clock through one overridable function and run the logic with a negative value (e.g. -2140000000) and across the wrap (2147483000 plus the interval); or shift the clock that way in a debug-only build and drive the screen in the simulator.",
+    "codeWrong": "hidden var _menuAt = -10000;\nfunction onMenu() {\n    var now = System.getTimer();\n    if (now - _menuAt < 700) { return true; }   // always true when now < 0\n    _menuAt = now;\n    WatchUi.pushView(new Rez.Menus.Main(), new MenuDelegate(), WatchUi.SLIDE_UP);\n    return true;\n}\n// and: hidden var _nextAt = 0; ... if (System.getTimer() < _nextAt) { return; }",
+    "codeCorrect": "hidden var _menuAt = null;   // null = never\nfunction onMenu() {\n    var now = System.getTimer();\n    if (_menuAt != null && now - _menuAt >= 0 && now - _menuAt < 700) { return true; }\n    _menuAt = now;\n    WatchUi.pushView(new Rez.Menus.Main(), new MenuDelegate(), WatchUi.SLIDE_UP);\n    return true;\n}\n// retry: hidden var _nextAt = null; ... if (_nextAt != null && _nextAt - System.getTimer() > 0) { return; }",
+    "source": "Field use, 2026-12: a watch app's in-activity menu stopped opening on a long-running Venu 3 (held button and touch-hold alike), leaving no way to save or leave the activity. Reproduced in the Connect IQ simulator by shifting the timer value negative; fixed with a null seed and difference compares. A repo-wide audit of the same code base found the raw-compare form too: an app-start config request that was never sent on such watches. SDK API docs: System.getTimer() returns Lang.Number (32-bit signed)."
   }
 ]
