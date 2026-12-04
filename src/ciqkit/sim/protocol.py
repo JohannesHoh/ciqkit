@@ -507,6 +507,12 @@ def validate_job(job: Job) -> list[str]:
             # and `name: ["x"]` used to pass as merely truthy.
             if not any(isinstance(v := c.args.get(a), str) and v for a in alts):
                 errs.append(f"{where}: missing {' or '.join(alts)} (a non-empty string)")
+            # An alternative that is present must be a string too: `prg: 7`
+            # beside a valid app_dir passed the check above, and the broker's
+            # scheduler thread (not a chunk worker) calls os.path.abspath on it.
+            for a in alts:
+                if (v := c.args.get(a)) is not None and not isinstance(v, str):
+                    errs.append(f"{where}: {a} must be a string, got {type(v).__name__}")
         if c.kind == ChunkKind.ACT:
             errs.extend(step_errors(c.args, where))
         elif c.kind == ChunkKind.LOAD and c.args.get("fit") is not None:

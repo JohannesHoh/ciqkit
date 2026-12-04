@@ -42,6 +42,7 @@ from . import preflight
 from . import prebuild as pb
 from . import protocol as proto
 from . import seedjournal
+from . import storage
 from . import transport
 from .._compat import open_lock_file, try_lock
 from .protocol import Job, Chunk, ChunkKind, JobState, Op
@@ -49,7 +50,9 @@ from .session import SimSession, SimError
 from .. import hold as holdlib
 from .. import leases as leaselib
 
-IDLE_EXIT_S = float(os.environ.get("CIQSIM_IDLE_EXIT_S", "600"))   # 10 min
+# 30 min. Was 10: the daemon restarted 68 times in 5 days, and every fresh
+# daemon's first load is cold -- it can cost a simulator restart (docs/sim.md).
+IDLE_EXIT_S = float(os.environ.get("CIQSIM_IDLE_EXIT_S", "1800"))
 SIM_LEASE_TIMEOUT_S = float(os.environ.get("CIQSIM_SIM_LEASE_TIMEOUT_S", "180"))
 # How long to wait for a timed-out chunk's worker thread to actually stop before
 # giving up on it and running the next job anyway. See Broker._reap_zombie.
@@ -224,6 +227,9 @@ class Broker:
         self._prebuilds: dict[str, pb.Prebuild] = {}
         self._tree_locks: dict[str, threading.Lock] = {}
         self._lane_tree: str | None = None
+        # The directory a given .prg the lane is pushing lies in: no prebuild
+        # of a tree containing it may start meanwhile (_tree_busy_locked).
+        self._lane_prg_dir: str | None = None
         self._pool = (pb.Pool(pb.WORKERS, self._pick_prebuild, self._prebuild_run)
                       if pb.WORKERS else None)
         self._prebuild_parent_dir: str | None = None
@@ -370,24 +376,42 @@ class Broker:
         return rec if rec is not None and rec.load_ix == ix else None
 
     def _chunk_tree(self, j: Job, ix: int) -> str | None:
-        """The tree chunk ``ix`` of ``j`` builds or seeds IN THE LANE, if any."""
+        """The tree chunk ``ix`` of ``j`` builds or seeds IN THE LANE, or
+        pushes a given .prg out of, if any."""
         c = j.chunks[ix]
         a = c.args or {}
         if c.kind == ChunkKind.SEED:
             return _realdir(a.get("app_dir"))
         if c.kind in (ChunkKind.LOAD, ChunkKind.TEST_BATCH):
-            if a.get("prg") or not a.get("app_dir"):
+            if a.get("prg"):
+                return self._prg_tree_locked(a["prg"])
+            if not a.get("app_dir"):
                 return None
             if c.kind == ChunkKind.LOAD and self._prebuild_for(j, ix) is not None:
                 return None
             return _realdir(a["app_dir"])
         return None
 
+    def _prg_tree_locked(self, prg: str) -> str | None:
+        """The prebuilt tree a given .prg lies in, if any. A ``--prg
+        <tree>/bin/NAME.prg`` is the very file a prebuild of that tree
+        rewrites, so pushing it is gated like a build of the tree: it waits
+        while one runs, and none starts while it is pushed (_lane_tree).
+        Only trees with a prebuild are candidates: any other tree is written
+        by the lane alone, which is busy pushing. Innermost tree wins."""
+        trees = {r.tree for r in self._prebuilds.values()}
+        if not trees:
+            return None
+        d = _realdir(os.path.dirname(os.path.abspath(prg)))
+        hits = [t for t in trees if _under(d, t)]
+        return max(hits, key=len) if hits else None
+
     def _waits_on_build(self, j: Job) -> bool:
         """Is ``j``'s next chunk waiting on a build off the lane? Its own
         prebuild not finished yet; or it builds or seeds a tree a prebuild is
         building right now (the tree lock would hold the lane up for the
-        whole build -- and a SEED must never patch a tree mid-build)."""
+        whole build -- and a SEED must never patch a tree mid-build), or
+        pushes a .prg out of that tree's output (_prg_tree_locked)."""
         ix = self._rewind_ix(j)
         rec = self._prebuild_for(j, ix)
         if rec is not None and rec.state not in pb.DONE:
@@ -401,6 +425,9 @@ class Broker:
         it, or a seed is live in it (or in a tree nobody knows)."""
         if tree is not None and tree == self._lane_tree:
             return True
+        if (tree is not None and self._lane_prg_dir is not None
+                and _under(self._lane_prg_dir, tree)):
+            return True     # the lane is pushing a .prg out of this tree
         return self._seed_live() and (self._seed_app_dir is None
                                       or self._seed_app_dir == tree)
 
@@ -425,13 +452,37 @@ class Broker:
 
     def _start_prebuilds_locked(self) -> None:
         """Wake the pool if a build waits. Caller holds the lock; called on
-        SUBMIT and every scheduler round, so one held back by a seed starts
-        once the restore has run. Which build, and whether now, is
-        _pick_prebuild's call."""
+        SUBMIT and every unheld scheduler round, so one held back by a seed
+        starts once the restore has run, and one held back for the lease once
+        the broker has it. Which build, and whether now, is _pick_prebuild's
+        call."""
         if self._pool is None or self._stop:
             return
         if any(r.state == pb.WANT and not r.discarded for r in self._prebuilds.values()):
             self._pool.kick()
+
+    def _builds_allowed_locked(self) -> bool:
+        """May a NEW build start now? Only while the broker holds the
+        machine-wide `sim` lease (or there is no lease to hold). A build
+        rewrites the checkout's bin/, which before builds left the lane it
+        only ever did under that lease: someone else holding it (a script on
+        the simulator, the user) is someone who may be using that output.
+        The user hold is _pick_prebuild's check (file I/O, outside the lock).
+        A build already running when the lease goes finishes."""
+        return not self._stop and (leaselib is None or self._sim_lease_cm is not None)
+
+    def _builds_waiting_locked(self) -> bool:
+        """Does a live job wait on a build not finished yet? Then the scheduler
+        takes the lease even with nothing runnable -- the lease is what lets
+        the build start (_builds_allowed_locked), and without it a job whose
+        only next step is its build would wait for ever."""
+        for rec in self._prebuilds.values():
+            if rec.state in pb.DONE or rec.discarded:
+                continue
+            j = self.jobs.get(rec.job_id)
+            if j is not None and j.state not in TERMINAL:
+                return True
+        return False
 
     def _pick_prebuild(self):
         """The build a free pool worker runs next, already marked RUNNING; or None.
@@ -444,9 +495,14 @@ class Broker:
         or seeds that same tree and outranks it: that chunk cannot start while
         any build of the tree is RUNNING (_waits_on_build), so a new batch
         build starting as the last one ends would hold an urgent job out
-        build after build."""
+        build after build.
+
+        Nothing starts under a user hold or without the `sim` lease
+        (_builds_allowed_locked)."""
+        if self._current_hold() is not None:
+            return None
         with self.cond:
-            if self._stop:
+            if not self._builds_allowed_locked():
                 return None
             now = time.time()
             mono = time.monotonic()
@@ -507,7 +563,7 @@ class Broker:
                     rec.retry_after = time.monotonic() + 1.0
             return
         t0 = time.monotonic()
-        d = prg = err = None
+        d = prg = err = git = None
         try:
             # Checked under the tree lock AND the broker lock: the scheduler
             # marks the lane's SEED / in-lane build (_lane_tree) under the
@@ -517,14 +573,17 @@ class Broker:
                 if self._stop or rec.discarded:
                     self._drop_prebuild_locked(rec)
                     return
-                if self._tree_busy_locked(rec.tree):
+                if self._tree_busy_locked(rec.tree) or not self._builds_allowed_locked():
                     rec.state = pb.WANT     # picked again once the tree is free
                     self.cond.notify_all()
                     return
             try:
                 built = _builder.build(rec.app_dir, rec.device, rec.timeout_s,
-                                       None, False)
+                                       None, False, tree_handle=rec.handle)
                 d, prg = pb.private_copy(built, self._prebuild_parent())
+                # Still under the tree lock, so no seed is in the tree and the
+                # checkout is as built: the journal's provenance for this copy.
+                git = storage.git_info(built)
             except BaseException as e:  # noqa: BLE001 -- becomes the job's error
                 err = e
         finally:
@@ -534,7 +593,8 @@ class Broker:
             if rec.state == pb.RUNNING:
                 rec.dir, rec.secs = d, secs
                 if err is None:
-                    rec.prg, rec.state = prg, pb.OK
+                    rec.prg, rec.origin, rec.state = prg, built, pb.OK
+                    rec.origin_git = git
                 else:
                     rec.error, rec.state = err, pb.FAILED
                 if rec.discarded:
@@ -676,7 +736,11 @@ class Broker:
                 self._sweep_prebuilds_locked()
                 self._start_prebuilds_locked()
                 job = self._runnable()
-                if job is None:
+                # Nothing runnable, but a job waits on its build: hold the lease
+                # rather than go idle, or the build -- which may only start
+                # under the lease -- never would.
+                for_builds = job is None and self._builds_waiting_locked()
+                if job is None and not for_builds:
                     # idle: maybe release the sim lease + consider idle-exit
                     self._go_idle_locked()
                     if not self._non_terminal():
@@ -698,6 +762,12 @@ class Broker:
                 # leaselib is None where fcntl is missing: there is no lease to
                 # take, and without this guard the loop below spun forever.
                 need_lease = self._sim_lease_cm is None and leaselib is not None
+                if for_builds and not need_lease:
+                    # Lease held: the pool may build. Wait for a build to end
+                    # (it notifies) or for new work; nothing to drive.
+                    self._start_prebuilds_locked()
+                    self.cond.wait(timeout=self._capped_by_restore(min(5.0, HOLD_POLL_S)))
+                    continue
             if need_lease:
                 # Taken OUTSIDE the lock: the acquire blocks for up to
                 # SIM_LEASE_TIMEOUT_S while someone else holds the simulator,
@@ -763,6 +833,11 @@ class Broker:
                 # a SEED's owner recorded, or its restore scheduled -- no
                 # prebuild of this tree may start.
                 self._lane_tree = self._chunk_tree(job, job.chunk_ix)
+                ca = chunk.args or {}
+                self._lane_prg_dir = (
+                    _realdir(os.path.dirname(os.path.abspath(ca["prg"])))
+                    if chunk.kind in (ChunkKind.LOAD, ChunkKind.TEST_BATCH)
+                    and ca.get("prg") else None)
             # Execute the chunk OUTSIDE the lock (may take seconds).
             try:
                 self._timed_chunk(job, chunk)
@@ -770,6 +845,7 @@ class Broker:
                 with self.cond:
                     self._chunk_running = False
                     self._lane_tree = None
+                    self._lane_prg_dir = None
 
     # ── the user hold ─────────────────────────────────────────────────────────
     def _current_hold(self):
@@ -803,9 +879,10 @@ class Broker:
         with self.cond:
             self._reap_old_jobs_locked()
             self._fail_seed_gated_locked()
-            # Builds go on under a hold: they never touch the simulator.
+            # No new build starts under a hold (_pick_prebuild): a build
+            # rewrites the checkout's bin/, which the person may be using now.
+            # One already running finishes.
             self._sweep_prebuilds_locked()
-            self._start_prebuilds_locked()
             # Every round, not only the first: a job submitted during the hold
             # starts its clock at SUBMIT and must not age behind the hold either.
             for j in self._non_terminal():
@@ -1428,6 +1505,7 @@ class Broker:
             prg = a.get("prg")
             project = a.get("project")
             built = False
+            origin = origin_git = None
             with self.cond:
                 rec = self._prebuild_for(job, job.chunk_ix)
             if rec is not None and not prg and a.get("app_dir"):
@@ -1440,8 +1518,18 @@ class Broker:
                 if rec.state != pb.OK:  # _waits_on_build keeps this from running
                     raise SimError("internal: LOAD ran before its build finished")
                 prg = rec.prg
+                # Where it was built, in the checkout: the storage journal's git
+                # provenance (sha, dirty) and its "prg" come from there, not
+                # from the private copy, which is not in git and is gone once
+                # the job is.
+                origin, origin_git = rec.origin, rec.origin_git
                 built = True
-                tm["prebuild_s"] = rec.secs
+                if not rec.reported:
+                    # Once per build: a rewind re-pushes the same copy and
+                    # builds nothing, so it must not count the build again
+                    # (scripts/chunk_times.py sums prebuild_s).
+                    tm["prebuild_s"] = rec.secs
+                    rec.reported = True
                 # The copy does not live in the project, so name it: the
                 # loaded-app key and the simulator's project root otherwise
                 # derive from the .prg's directory.
@@ -1472,6 +1560,9 @@ class Broker:
                               # the chunk's own force, else the session default.
                               **({"force": True} if built else _given(a, "force")),
                               **({"storage_start": a["storage"]} if "storage" in a
+                                 else {}),
+                              **({"origin": origin} if origin else {}),
+                              **({"origin_git": origin_git} if origin_git is not None
                                  else {}),
                               **_given(a, "fit"))
             finally:
@@ -1992,11 +2083,19 @@ class Broker:
         self._stop_prebuilds()
 
     def _stop_prebuilds(self) -> None:
-        """Drop every private copy; wait a bounded time for the pool.
+        """Kill every build in flight, drop every private copy; wait a bounded
+        time for the pool.
 
-        A build still running after PREBUILD_JOIN_S is left to its own timeout
-        (run_killing_tree kills its process tree); its thread is a daemon, and
+        Killed, not left to its own timeout: run_killing_tree starts monkeyc
+        in its own session / job object, so nothing else takes it down with
+        the broker, and it would go on writing the checkout's bin/ after the
+        daemon is gone (beside the next broker's build of the same tree). A
+        pool thread still inside the call after PREBUILD_JOIN_S is a daemon;
         it removes its copy itself when it returns (discarded)."""
+        with self.cond:
+            handles = [r.handle for r in self._prebuilds.values()]
+        for h in handles:
+            h.kill()        # a build not started yet is killed as it starts
         if self._pool is not None:
             self._pool.stop(PREBUILD_JOIN_S)
         with self.cond:
@@ -2284,7 +2383,48 @@ def _given(args: dict, *names: str) -> dict:
 
 
 def _realdir(path: str | None) -> str | None:
-    return os.path.realpath(os.path.abspath(path)) if path else None
+    """The key for a project tree: one spelling per directory on disk.
+
+    realpath resolves symlinks but keeps the case as typed on a
+    case-insensitive filesystem (macOS's default), so ``~/dev/App`` and
+    ``~/dev/app`` -- one checkout -- were two keys: two tree locks, and a seed
+    gate or a build gate that the other spelling walked straight past. Each
+    component is replaced by its on-disk spelling (_true_case); on Windows,
+    which is case-insensitive throughout, normcase on top folds what is left
+    (the drive letter, a path that does not exist yet)."""
+    if not path:
+        return None
+    return os.path.normcase(_true_case(os.path.realpath(os.path.abspath(path))))
+
+
+def _true_case(path: str) -> str:
+    """``path`` with each existing component spelled as the directory lists it.
+
+    Only where the typed name resolves but is not listed verbatim, i.e. on a
+    case-insensitive filesystem: on a case-sensitive one ``App`` and ``app``
+    are two directories, and a name that does not resolve is left as typed.
+    One listdir per component; the trees a broker sees are a handful."""
+    drive, rest = os.path.splitdrive(path)
+    sep = os.sep
+    cur = drive + sep if rest.startswith(("/", "\\")) else drive
+    for name in [p for p in rest.replace("\\", "/").split("/") if p]:
+        nxt = os.path.join(cur, name)
+        if os.path.lexists(nxt):
+            try:
+                entries = os.listdir(cur or ".")
+            except OSError:
+                entries = [name]
+            if name not in entries:
+                folded = [e for e in entries if e.casefold() == name.casefold()]
+                if len(folded) == 1:
+                    nxt = os.path.join(cur, folded[0])
+        cur = nxt
+    return cur or path
+
+
+def _under(path: str, tree: str) -> bool:
+    """Is ``path`` (a _realdir key) ``tree`` itself or inside it?"""
+    return path == tree or path.startswith(tree.rstrip(os.sep) + os.sep)
 
 
 # ── control-channel server ────────────────────────────────────────────────────

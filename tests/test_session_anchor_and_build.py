@@ -320,3 +320,91 @@ def test_no_display_box_means_no_strict_proof(monkeypatch):
     monkeypatch.setattr(session_mod.su, "sim_display_box", lambda img, dev: None)
     monkeypatch.setattr(SimSession, "_face_box", lambda self, img: None)
     assert s._pixels_changed(_hud(), _hud(digit_on=True)) is False
+
+
+# --- a simulator crash during a gesture fails it at once ----------------------
+
+def test_a_crash_dialog_during_an_act_fails_it_without_re_sends(monkeypatch):
+    """The app is gone with the simulator: three blind re-sends cannot land,
+    and a screen that "changed" into the crash proves nothing."""
+    s = _session_with_fake_screen(monkeypatch, changed=False, ocr_result=None)
+    inputs = []
+
+    def crash_on_input(self, *a, **k):
+        inputs.append(a)
+        session_mod.su.note_dismissed("simulator_crash_dialog", process="simulator",
+                                      dialog="simulator quit unexpectedly")
+    monkeypatch.setattr(SimSession, "_do_input", crash_on_input)
+    r = s.act("key", key="enter", delay=0, settle_s=0)
+    assert r["ok"] is False and r["confirmed"] is False
+    assert "crashed" in r["reason"] and r.get("simulator_crashed") is True
+    assert len(inputs) == 1, f"re-sent {len(inputs) - 1} times after the crash"
+    assert s.current is None, "the crashed app is still taken as loaded"
+
+
+def test_a_crash_dialog_from_before_the_act_does_not_fail_it(monkeypatch):
+    s = _session_with_fake_screen(monkeypatch, changed=True, ocr_result=None)
+    scans = []
+
+    def scan(**k):
+        # Only the scan before the gesture (the first) finds the old dialog.
+        scans.append(1)
+        if len(scans) == 1:
+            session_mod.su.note_dismissed("simulator_crash_dialog", process="simulator")
+    monkeypatch.setattr(session_mod.su, "dismiss_modal_dialogs", scan)
+    r = s.act("tap", delay=0, settle_s=0)
+    assert r["ok"] is True and r.get("simulator_crashed") is True
+
+
+def _scan_notes_crash_after_input(monkeypatch, process):
+    """A real run: only a dialog scan notes the dialog, and it finds one only
+    once the gesture has been sent."""
+    inputs = []
+    monkeypatch.setattr(SimSession, "_do_input", lambda self, *a, **k: inputs.append(a))
+    monkeypatch.setattr(
+        session_mod.su, "dismiss_modal_dialogs",
+        lambda **k: inputs and session_mod.su.note_dismissed(
+            "simulator_crash_dialog", process=process))
+    return inputs
+
+
+def test_a_crash_found_by_the_scan_after_the_input_fails_the_act(monkeypatch):
+    s = _session_with_fake_screen(monkeypatch, changed=False, ocr_result=None)
+    inputs = _scan_notes_crash_after_input(monkeypatch, "simulator")
+    r = s.act("key", key="enter", delay=0, settle_s=0)
+    assert r["ok"] is False and "crashed" in r["reason"]
+    assert len(inputs) == 1 and s.current is None
+
+
+def test_a_crash_the_screen_changed_into_does_not_confirm_the_act(monkeypatch):
+    s = _session_with_fake_screen(monkeypatch, changed=True, ocr_result=None)
+    _scan_notes_crash_after_input(monkeypatch, "simulator")
+    r = s.act("tap", delay=0, settle_s=0)
+    assert r["ok"] is False and "crashed" in r["reason"]
+
+
+def test_a_helper_crash_does_not_fail_the_act(monkeypatch):
+    s = _session_with_fake_screen(monkeypatch, changed=True, ocr_result=None)
+    _scan_notes_crash_after_input(monkeypatch, "WebKit Web Content")
+    r = s.act("tap", delay=0, settle_s=0)
+    assert r["ok"] is True and s.current is not None
+
+
+def test_a_prebuilt_copys_storage_run_gets_its_checkout_origin(monkeypatch):
+    s = SimSession.__new__(SimSession)
+    seen = {}
+
+    class _Run:
+        def __init__(self, prg, **kw):
+            seen.update(kw, prg=prg)
+
+        def begin(self):
+            return self
+    monkeypatch.setattr(session_mod.storage, "StorageRun", _Run)
+    s._prg_origin = "/src/proj/bin/app.prg"
+    s._prg_origin_git = {"sha": "abc", "dirty": False}
+    s._storage_begin("/private/x/app.prg", "app", "load", "fresh")
+    assert seen["origin"] == "/src/proj/bin/app.prg" and seen["prg"] == "/private/x/app.prg"
+    assert seen["origin_git"] == {"sha": "abc", "dirty": False}
+    s._storage_begin("/private/x/app.prg", None, "test", "fresh")
+    assert seen["origin"] is None and seen["origin_git"] is None

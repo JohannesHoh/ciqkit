@@ -26,13 +26,33 @@ def test_summary_totals():
     assert s["kinds"]["ACT"] == {"n": 2, "failed": 1, "secs": 3.0}
     # a prebuilt LOAD's prebuild_s is build time too
     assert (s["build_s"], s["load_s"], s["builds"]) == (35.0, 35.0, 2)
-    # two "restarting" lines, one with a reason line (one restart from an
-    # older broker logs none)
-    assert (s["restarts"], s["restart_s"]) == (2, 12.5)
-    assert dict(s["restart_reasons"]) == {"load-unverified": 1, "unlogged": 1}
+    # a done whose start the log cut off, a reason + its kill line, and a kill
+    # line with no reason (an older broker's restart)
+    assert (s["restarts"], s["restart_s"]) == (3, 12.5)
+    assert dict(s["restart_reasons"]) == {"load-unverified": 1, "unlogged": 2}
     assert (s["jobs"], s["run_s"], s["wait_s"], s["rewinds"]) == (1, 33.0, 17.0, 1)
     out = ct.render(s)
-    assert "LOAD" in out and "restarts: 2" in out and "load-unverified 1" in out
+    assert "LOAD" in out and "restarts: 3" in out and "load-unverified 1" in out
+
+
+def test_a_restart_that_found_no_simulator_to_kill_is_not_unlogged():
+    """_quit_simulator logs no "restarting" line when nothing was running; the
+    reason and done lines alone are one fully logged restart."""
+    log = [
+        "INFO ciqkit.sim simulator restart reason=wedged job=a detail=-",
+        "INFO ciqkit.capture simulator restart done secs=9.0",
+        "INFO ciqkit.sim simulator restart reason=load-unverified job=b detail=-",
+        "INFO ciqkit.capture restarting the Connect IQ simulator",
+        "INFO ciqkit.capture simulator restart done secs=11.0",
+        # a restart that failed: reason, kill, no done; then another
+        "INFO ciqkit.sim simulator restart reason=wedged job=c detail=-",
+        "INFO ciqkit.capture restarting the Connect IQ simulator",
+        "INFO ciqkit.sim simulator restart reason=wedged job=c detail=-",
+        "INFO ciqkit.capture simulator restart done secs=10.0",
+    ]
+    s = ct.summarise(log)
+    assert (s["restarts"], s["restart_s"]) == (4, 30.0)
+    assert dict(s["restart_reasons"]) == {"wedged": 3, "load-unverified": 1}
 
 
 def test_main_reads_a_file(tmp_path, capsys):

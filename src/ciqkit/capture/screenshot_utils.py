@@ -824,6 +824,23 @@ def drain_dismissed() -> list:
     return out
 
 
+def dismissed_mark() -> int:
+    """A mark for :func:`crash_noted`: what has been noted so far."""
+    return len(_DISMISSED)
+
+
+def crash_noted(mark: int = 0, app_only: bool = False) -> dict | None:
+    """The simulator crash dialog dismissed since ``mark`` (a
+    :func:`dismissed_mark`), if any. Read without draining: the session's
+    result wrapper still reports it. ``app_only`` skips a helper's crash
+    (webkit, monkeydo...), where the simulator and the loaded app are still up."""
+    for ev in _DISMISSED[mark:]:
+        if ev.get("kind") == "simulator_crash_dialog" and (
+                not app_only or _sw.SIM_APP_RE.search(ev.get("process") or "")):
+            return ev
+    return None
+
+
 def close_aux_windows() -> list:
     """Close every simulator window that is not the device window (macOS).
 

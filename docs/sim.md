@@ -11,7 +11,8 @@ unit**: the scheduler re-picks the best job at every chunk boundary, so a job
 that arrives mid-chunk starts as soon as the current chunk finishes rather than
 waiting for the whole job.
 
-The daemon starts itself on your first command and exits after 10 minutes idle.
+The daemon starts itself on your first command and exits after 30 minutes idle
+(`CIQSIM_IDLE_EXIT_S`).
 You never start it by hand.
 
 ## Priorities
@@ -98,7 +99,12 @@ the simulator's time: a load that follows a seed in the same job (it must
 compile that seed in), and `sim test`. A project's build waits while another
 job's seed is patched into it, and a seed waits for a build of its project
 already running. Queued builds start in job-priority order (an urgent job's
-build goes ahead of earlier batch builds of the same project). `CIQSIM_BUILD_WORKERS=0` builds everything inside the job.
+build goes ahead of earlier batch builds of the same project). A build starts
+only while the broker holds the machine-wide `sim` lease and you have no hold
+on the simulator, as a build inside the job did; one already running finishes.
+A `--prg` that lies in a project being built (its `bin/`) is not pushed until
+that build is done. Stopping the broker kills the builds it has running.
+`CIQSIM_BUILD_WORKERS=0` builds everything inside the job.
 
 ## Load verification
 
@@ -813,7 +819,7 @@ app not running.
   Measured on one project: first capture after a broker restart 87 s (two
   attempts); the next capture 5.7 s (warm path). Leaving the daemon running
   between captures — the normal case, since it starts itself and exits after
-  10 minutes idle — avoids this entirely.
+  30 minutes idle — avoids this entirely.
 
   Windows does not have this limit: the simulator destroys and re-creates its
   device view on every push, unchanged build included, so the broker sees the

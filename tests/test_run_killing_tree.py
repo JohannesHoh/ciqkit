@@ -240,3 +240,56 @@ def test_a_finished_run_disarms_the_job_before_closing_it():
     assert w.calls == [("close", 7)]
     _compat._close_job(None, w, finished=True)
     assert w.calls == [("close", 7)]
+
+
+# ── TreeHandle: a stopping broker kills its builds' trees ─────────────────────
+
+def test_a_tree_handle_kills_the_whole_tree_from_another_thread():
+    """A broker that stops kills its off-lane builds: run_killing_tree starts
+    them in their own session / job, so nothing else takes them down, and a
+    monkeyc left running writes the checkout's bin/ after the daemon is gone."""
+    import threading
+    h = _compat.TreeHandle()
+    threading.Timer(1.0, h.kill).start()
+    t0 = time.monotonic()
+    r = _compat.run_killing_tree([sys.executable, "-c", _CHILD, "wait"], timeout=30,
+                                 capture_output=True, encoding="utf-8",
+                                 errors="replace", stdin=subprocess.DEVNULL,
+                                 tree_handle=h, **_compat.hidden_console_kwargs())
+    elapsed = time.monotonic() - t0
+    gpid = int(r.stdout.split("GRANDCHILD", 1)[1].split()[0])
+    try:
+        assert elapsed < 10, f"took {elapsed:.1f}s after the kill"
+        assert r.returncode != 0
+        assert _wait_dead(gpid), "the grandchild survived the handle's kill"
+    finally:
+        if _compat.pid_alive(gpid):
+            if _compat.IS_WIN:
+                from ciqkit import _winapi
+                _winapi.terminate(gpid)
+            else:
+                import os
+                import signal
+                os.kill(gpid, signal.SIGKILL)
+
+
+def test_a_handle_killed_before_the_start_kills_the_child_as_it_starts():
+    h = _compat.TreeHandle()
+    h.kill()
+    t0 = time.monotonic()
+    r = _compat.run_killing_tree([sys.executable, "-c", "import time; time.sleep(30)"],
+                                 timeout=30, capture_output=True, tree_handle=h,
+                                 stdin=subprocess.DEVNULL,
+                                 **_compat.hidden_console_kwargs())
+    assert time.monotonic() - t0 < 10 and r.returncode != 0
+
+
+def test_a_kill_after_the_run_ended_does_nothing():
+    h = _compat.TreeHandle()
+    r = _compat.run_killing_tree([sys.executable, "-c", "pass"], timeout=30,
+                                 capture_output=True, tree_handle=h,
+                                 stdin=subprocess.DEVNULL,
+                                 **_compat.hidden_console_kwargs())
+    assert r.returncode == 0
+    h.kill()        # the run is over: no pid or job handle to reach
+    assert h._run is None

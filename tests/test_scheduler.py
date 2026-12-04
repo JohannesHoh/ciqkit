@@ -50,6 +50,7 @@ class FakeSession:
         self.seeded = False
         self.builds = []       # (job_label, seeded_at_build_time)
         self.pushes = []       # (job_label, prg) of every load()
+        self.load_kw = []      # the keyword arguments of every load()
         self.reach_s = 0.0
 
     def _rec(self, kind):
@@ -80,6 +81,7 @@ class FakeSession:
         self._rec("LOAD:" + app)
         with self.lock:
             self.pushes.append((getattr(self, "_label", "?"), prg))
+            self.load_kw.append(k)
         self._span(t0)
         return {"ok": True}
 
@@ -151,7 +153,7 @@ def fake_builder(monkeypatch, tmp_path):
     copies it into the job's private dir -- named like a real build's output."""
     n = [0]
 
-    def build(app_dir, device, timeout_s, build_cmd, tests):
+    def build(app_dir, device, timeout_s, build_cmd, tests, tree_handle=None):
         fake = FakeSession.latest
         t0 = time.time()
         with fake.lock:
@@ -2028,3 +2030,204 @@ def test_a_chunk_result_carries_its_restarts():
     assert fake.restart_job == j.id
     assert done.results[0]["restarts"] == [{"reason": "load-unverified", "secs": 6.5}]
     assert "restarts" not in done.results[1]
+
+
+# ── review fixes for builds off the lane ──────────────────────────────────────
+
+def test_shutdown_kills_a_build_in_flight(tmp_path, monkeypatch):
+    """The build runs in its own session (run_killing_tree), so a broker that
+    merely stopped waiting left monkeyc writing bin/ after it exited."""
+    monkeypatch.setattr(broker_mod, "PREBUILD_JOIN_S", 5.0)
+    seen = []
+
+    def build(app_dir, device, timeout_s, build_cmd, tests, tree_handle=None):
+        seen.append(tree_handle)
+        end = time.time() + 10
+        while not tree_handle.killed and time.time() < end:
+            time.sleep(0.02)
+        raise broker_mod.SimError("build failed: killed")
+    monkeypatch.setattr(builder_mod, "build", build)
+    b, fake, th = _run_broker()
+    job = _built_job("slow", Priority.NORMAL, str(tmp_path / "projS"))
+    b.handle({"op": Op.SUBMIT, "job": job.to_dict()})
+    _wait_for(lambda: seen, what="the build started")
+    t0 = time.time()
+    b.handle({"op": Op.SHUTDOWN})
+    th.join(10)
+    assert seen[0].killed, "the build's process tree was left running"
+    assert time.time() - t0 < 4, "shutdown waited for the build instead of killing it"
+
+
+def test_a_load_of_a_prg_in_a_tree_being_built_waits_for_the_build(tmp_path):
+    """--prg <tree>/bin/NAME.prg is the file a prebuild of that tree rewrites:
+    pushing it mid-build pushes half a file, or another job's build."""
+    b, fake, _ = _run_broker()
+    fake.prebuild_s = 0.6
+    app_dir = tmp_path / "projP"
+    (app_dir / "bin").mkdir(parents=True)
+    building = _built_job("building", Priority.BATCH, str(app_dir))
+    b.handle({"op": Op.SUBMIT, "job": building.to_dict()})
+    _wait_for(lambda: fake.prebuilds, what="the build started")
+    given = Job(app="appP", label="given", priority=Priority.URGENT, chunks=[
+        Chunk(ChunkKind.LOAD, {"prg": str(app_dir / "bin" / "projP.prg"),
+                               "device": "venu3"}, expected_s=0.1, max_s=5)])
+    b.handle({"op": Op.SUBMIT, "job": given.to_dict()})
+    for j in (building, given):
+        assert _wait_done(b, j.id).state == JobState.DONE, b.jobs[j.id].error
+    b.handle({"op": Op.SHUTDOWN})
+    (_t0, t1), = fake.prebuild_spans
+    t_push = next(s for (s, _e) in fake.busy)   # the first session call is its push
+    assert t_push >= t1, "the given .prg was pushed while its tree was being built"
+
+
+def test_no_build_of_a_tree_starts_while_the_lane_pushes_a_prg_from_it(tmp_path):
+    fake = FakeSession()
+    b = Broker(session=fake)
+    b._pool.kick = lambda: None         # the test picks by hand
+    app_dir = tmp_path / "projP"
+    (app_dir / "bin").mkdir(parents=True)
+    job = _built_job("batch", Priority.BATCH, str(app_dir))
+    b.handle({"op": Op.SUBMIT, "job": job.to_dict()})
+    rec = b._prebuilds[job.id]
+    # What the scheduler marks as a given-.prg LOAD starts (_lane_prg_dir).
+    b._lane_prg_dir = broker_mod._realdir(str(app_dir / "bin"))
+    assert b._pick_prebuild() is None
+    b._lane_prg_dir = None
+    assert b._pick_prebuild() is rec
+
+
+def test_a_prebuilt_load_names_its_checkout_build_for_the_storage_journal(tmp_path, monkeypatch):
+    """The private copy is not in git and is deleted with the job: the journal's
+    sha/dirty flag and its "prg" must come from the build in the checkout."""
+    b, fake, _ = _run_broker()
+    # The checkout's state at build time; reading it at LOAD would also see a
+    # seed or a commit that came after.
+    states = iter([{"sha": "at-build", "dirty": False}])
+    monkeypatch.setattr(broker_mod.storage, "git_info",
+                        lambda p: next(states, {"sha": "later", "dirty": True}))
+    job = _built_job("j", Priority.NORMAL, str(tmp_path / "projO"))
+    b.handle({"op": Op.SUBMIT, "job": job.to_dict()})
+    assert _wait_done(b, job.id).state == JobState.DONE
+    b.handle({"op": Op.SHUTDOWN})
+    (kw,) = fake.load_kw
+    assert kw["origin_git"] == {"sha": "at-build", "dirty": False}
+    pushed = fake.pushes[0][1]
+    # The fake build writes under tmp_path/build-<n>/bin; the copy lives in
+    # the private prebuild dir and is gone with the job.
+    assert kw["origin"] != pushed
+    assert kw["origin"].startswith(str(tmp_path)) and os.path.isfile(kw["origin"])
+    assert os.path.basename(kw["origin"]) == os.path.basename(pushed)
+
+
+def test_a_rewind_logs_its_prebuild_time_once(tmp_path, caplog):
+    import logging
+    caplog.set_level(logging.INFO, logger="ciqkit.sim.broker")
+    b, fake, _ = _run_broker()
+    fake.act_s_by_label["venu"] = 0.3
+    app = str(tmp_path / "projP")
+    venu = Job(app="appP", label="venu", priority=Priority.BATCH, chunks=[
+        Chunk(ChunkKind.LOAD, {"app_dir": app, "device": "venu3"}, expected_s=0.1, max_s=5),
+        Chunk(ChunkKind.ACT, {}, expected_s=0.1, max_s=5),
+        Chunk(ChunkKind.SHOT, {"name": "v"}, expected_s=0.1, max_s=5),
+    ])
+    b.handle({"op": Op.SUBMIT, "job": venu.to_dict()})
+    _wait_for(lambda: ("venu", "ACT") in fake.log, what="the venu job's act")
+    other = _mk("appO", "other", Priority.URGENT, 1)
+    b.handle({"op": Op.SUBMIT, "job": other.to_dict()})
+    assert _wait_done(b, venu.id).rewinds == 1
+    b.handle({"op": Op.SHUTDOWN})
+    loads = [r.getMessage() for r in caplog.records
+             if r.getMessage().startswith(f"chunk done job={venu.id} ")
+             and "kind=load" in r.getMessage()]
+    assert len(loads) == 2, loads
+    assert ["prebuild_s=" in m for m in loads] == [True, False], loads
+
+
+class _GrantLeases:
+    """A 'sim' lease that is free: taken at once, and counted."""
+    taken = 0
+
+    class _Cm:
+        def __enter__(self):
+            _GrantLeases.taken += 1
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    @staticmethod
+    def lease(*a, **k):
+        return _GrantLeases._Cm()
+
+    @staticmethod
+    def status():
+        return []
+
+
+def test_builds_start_only_under_the_sim_lease_and_a_job_waiting_on_one_gets_it(tmp_path):
+    """A build rewrites the checkout's bin/; in the lane that only ever
+    happened under the machine-wide lease. Nothing is runnable while the only
+    job waits on its build, so the broker must take the lease for the build --
+    or the build, which needs it, would never start."""
+    b, fake, _ = _run_broker()
+    broker_mod.leaselib = _GrantLeases
+    _GrantLeases.taken = 0
+    try:
+        assert not b._builds_allowed_locked()
+        job = _built_job("j", Priority.NORMAL, str(tmp_path / "projL"))
+        b.handle({"op": Op.SUBMIT, "job": job.to_dict()})
+        assert _wait_done(b, job.id).state == JobState.DONE, b.jobs[job.id].error
+        assert _GrantLeases.taken >= 1
+    finally:
+        broker_mod.leaselib = None
+        b.handle({"op": Op.SHUTDOWN})
+
+
+def test_no_build_starts_while_someone_else_holds_the_sim_lease(tmp_path):
+    fake = FakeSession()
+    b = Broker(session=fake)
+    b._pool.kick = lambda: None
+    job = _built_job("j", Priority.NORMAL, str(tmp_path / "projL"))
+    b.handle({"op": Op.SUBMIT, "job": job.to_dict()})
+    broker_mod.leaselib = _GrantLeases
+    try:
+        b._sim_lease_cm = None          # the broker does not hold it
+        assert b._pick_prebuild() is None
+        b._sim_lease_cm = _GrantLeases._Cm()
+        assert b._pick_prebuild() is b._prebuilds[job.id]
+    finally:
+        broker_mod.leaselib = None
+
+
+def test_no_build_starts_under_a_user_hold(tmp_path, monkeypatch):
+    fake = FakeSession()
+    b = Broker(session=fake)
+    b._pool.kick = lambda: None
+    job = _built_job("j", Priority.NORMAL, str(tmp_path / "projH"))
+    b.handle({"op": Op.SUBMIT, "job": job.to_dict()})
+    monkeypatch.setattr(Broker, "_current_hold", lambda self: object())
+    assert b._pick_prebuild() is None
+    monkeypatch.setattr(Broker, "_current_hold", lambda self: None)
+    assert b._pick_prebuild() is b._prebuilds[job.id]
+
+
+def test_two_spellings_of_one_checkout_are_one_tree(tmp_path):
+    """realpath keeps the typed case on a case-insensitive filesystem (macOS,
+    Windows): ~/dev/App and ~/dev/app were two tree locks for one checkout."""
+    real = tmp_path / "MyProj"
+    real.mkdir()
+    other = str(tmp_path / "myproj")
+    key = broker_mod._realdir(str(real))
+    if os.path.isdir(other):            # case-insensitive filesystem
+        assert broker_mod._realdir(other) == key
+        assert broker_mod._realdir(os.path.join(other, "bin")) == os.path.join(key, "bin")
+    else:                               # case-sensitive: two different paths
+        assert broker_mod._realdir(other) != key
+    assert os.path.normcase(key).endswith(os.path.normcase("MyProj"))
+    assert broker_mod._under(os.path.join(key, "bin"), key)
+    assert not broker_mod._under(key + "2", key)
+
+
+def test_the_idle_exit_default_is_half_an_hour():
+    if "CIQSIM_IDLE_EXIT_S" not in os.environ:
+        assert broker_mod.IDLE_EXIT_S == 1800

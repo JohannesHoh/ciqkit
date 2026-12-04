@@ -11,6 +11,7 @@ import errno
 import os
 import subprocess
 import sys
+import threading
 
 IS_WIN = sys.platform == "win32"
 
@@ -21,7 +22,7 @@ else:
 
 __all__ = ["IS_WIN", "pid_alive", "try_lock", "lock_blocking", "unlock",
            "open_lock_file", "detached_popen", "hidden_console_kwargs",
-           "kill_tree", "run_killing_tree", "tree_order"]
+           "kill_tree", "run_killing_tree", "tree_order", "TreeHandle"]
 
 
 def pid_alive(pid) -> bool:
@@ -301,7 +302,40 @@ def _close_job(job, w, finished: bool) -> None:
     w.close_handle(job)
 
 
+class TreeHandle:
+    """Lets another thread kill a :func:`run_killing_tree` child's whole tree.
+
+    The broker's off-lane builds run monkeyc this way on pool threads; a
+    stopping broker kills their trees rather than leave a java that leads its
+    own session building on after the daemon is gone. A kill before the child
+    starts kills it as soon as it does; a kill after the run ended does
+    nothing -- the job handle is closed by then and the pid may be reused.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._run = None        # (proc, job, w) while the child runs
+        self.killed = False
+
+    def kill(self) -> None:
+        with self._lock:
+            self.killed = True
+            if self._run is not None:
+                _kill_tree(*self._run)
+
+    def _attach(self, proc, job, w) -> None:
+        with self._lock:
+            self._run = (proc, job, w)
+            if self.killed:
+                _kill_tree(proc, job, w)
+
+    def _detach(self) -> None:
+        with self._lock:
+            self._run = None
+
+
 def run_killing_tree(argv, *, timeout: float, kill_grace_s: float = 2.0,
+                     tree_handle: TreeHandle | None = None,
                      **kwargs) -> subprocess.CompletedProcess:
     """``subprocess.run(argv, timeout=timeout, **kwargs)`` that really returns.
 
@@ -325,6 +359,9 @@ def run_killing_tree(argv, *, timeout: float, kill_grace_s: float = 2.0,
     The new group also means a Ctrl-C in the caller's terminal no longer
     reaches the child directly; the caller's KeyboardInterrupt kills the tree
     instead, so the effect is the same.
+
+    ``tree_handle`` (a :class:`TreeHandle`) lets another thread kill the tree
+    while it runs; the call then returns as the child's death leaves it.
     """
     if kwargs.pop("capture_output", False):
         kwargs["stdout"] = kwargs["stderr"] = subprocess.PIPE
@@ -336,6 +373,8 @@ def run_killing_tree(argv, *, timeout: float, kill_grace_s: float = 2.0,
     else:
         kwargs["start_new_session"] = True
         proc = subprocess.Popen(argv, **kwargs)
+    if tree_handle is not None:
+        tree_handle._attach(proc, job, w)
     finished = False
     try:
         out, err = proc.communicate(timeout=timeout)
@@ -360,6 +399,10 @@ def run_killing_tree(argv, *, timeout: float, kill_grace_s: float = 2.0,
         _kill_tree(proc, job, w)
         raise
     finally:
+        if tree_handle is not None:
+            # The child has exited or been killed: no kill from now on, which
+            # could reach a reused pid or a closed job handle.
+            tree_handle._detach()
         try:
             proc.wait(timeout=kill_grace_s)
         except subprocess.TimeoutExpired:

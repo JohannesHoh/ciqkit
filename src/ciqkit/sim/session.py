@@ -318,7 +318,8 @@ class SimSession:
     def load(self, app: str, prg: str, device: str = DEFAULT_DEVICE,
              project: str | None = None, force: bool = False,
              max_attempts: int = 3, anchor=None,
-             storage_start: str = "fresh", fit: str | None = None) -> dict:
+             storage_start: str = "fresh", fit: str | None = None,
+             origin: str | None = None, origin_git: dict | None = None) -> dict:
         """Push the .prg and VERIFY it loaded -- not the watchface, not blank,
         not Connect IQ's loading screen.
 
@@ -341,13 +342,22 @@ class SimSession:
         the app is verified loaded -- see :meth:`fit_playback`. A playback that
         did not start fails the load: the app is up but not fed the data the
         caller asked for, and a screenshot of that would be confidently wrong.
+
+        ``origin``: the build in the checkout ``prg`` is a private copy of (the
+        broker's off-lane builds). The storage journal takes its git
+        provenance and its ``prg`` from there; the copy is not in git.
+        ``origin_git`` is that checkout's sha/dirty as of the build.
         """
         self._prime_fit = fit
+        self._prg_origin = origin
+        self._prg_origin_git = origin_git
         try:
             res = self._load(app, prg, device, project, force, max_attempts, anchor,
                              storage_start)
         finally:
             self._prime_fit = None
+            self._prg_origin = None
+            self._prg_origin_git = None
         if fit:
             res["fit"] = self.fit_playback(fit)
         return res
@@ -470,8 +480,11 @@ class SimSession:
     def _storage_begin(self, prg: str, app: str | None, kind: str, start: str):
         """Journal + reset ``prg``'s sim storage. A failure to journal never
         fails the load; a declared fixture that cannot be applied does."""
-        self._storage_run = storage.StorageRun(prg, kind=kind, app=app, start=start,
-                                               quiet=True).begin()
+        self._storage_run = storage.StorageRun(
+            prg, kind=kind, app=app, start=start, quiet=True,
+            origin=getattr(self, "_prg_origin", None) if kind == "load" else None,
+            origin_git=getattr(self, "_prg_origin_git", None) if kind == "load" else None,
+        ).begin()
 
     def _storage_crash_check(self, artifacts: str | None,
                              crash_screen: bool = False) -> str | None:
@@ -867,6 +880,10 @@ class SimSession:
         window with no effect the input verifiably did not land -- which does
         happen, most often to the first key after a cold load -- so re-sending
         it cannot act twice. Retries are logged.
+
+        A simulator crash dialog dismissed during the gesture fails it at
+        once (``_crashed``): the app is gone, so no re-send can land, and a
+        screen that "changed" into the crash is no proof of the gesture.
         """
         if settle_s is None:
             settle_s = self.SETTLE_S
@@ -892,6 +909,10 @@ class SimSession:
             self._note_display(self._capture())
         else:
             self._note_display(before)
+        # Crash dialogs dismissed from here on are this gesture's doing; one
+        # dismissed before it (dismiss_modal_dialogs above) may be an older
+        # crash the simulator has been restarted since.
+        mark = su.dismissed_mark()
         for attempt in range(retries + 1):
             if attempt:
                 log.info("act %s%s: no effect after %.1fs; re-sending (attempt %d of %d)",
@@ -915,12 +936,20 @@ class SimSession:
                 # Keying this on `anchor is None` instead made a machine without
                 # an OCR backend fail every anchored gesture outright -- an
                 # anchor gating a result it was only ever meant to confirm.
+                if (crash := self._crashed(mark, attempt + 1)) is not None:
+                    return crash
                 if anchor_ok is True or (anchor_ok is None and changed):
+                    if (crash := self._scan_crash(mark, attempt + 1)) is not None:
+                        return crash
                     return {"ok": True, "confirmed": True, "changed": changed,
                             "anchor": anchor_ok, "attempts": attempt + 1}
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(self.SETTLE_POLL_S)
+            # Nothing above looks for the dialog: only a scan notes it. One
+            # after the settle window, so a crash is never re-sent into.
+            if (crash := self._scan_crash(mark, attempt + 1)) is not None:
+                return crash
             # Before a re-send, prove the screen REALLY did not move. The test
             # above is coarse on purpose and reads a one-digit change as none;
             # re-sending a BACK that had landed took a HUD counter 0 -> 2 -> 5.
@@ -946,6 +975,29 @@ class SimSession:
             # The screen did not move, so `after` is still the baseline; keep
             # comparing against the original one.
         return {"ok": False, "confirmed": False, "reason": last_reason}
+
+    def _scan_crash(self, mark: int, attempts: int) -> dict | None:
+        """Look for (and dismiss) a crash dialog now, then :meth:`_crashed`.
+        Only ``dismiss_modal_dialogs`` notes one, so without this scan after
+        the input ``_crashed`` could never fire in a real run."""
+        su.dismiss_modal_dialogs(verbose=False)
+        return self._crashed(mark, attempts)
+
+    def _crashed(self, mark: int, attempts: int) -> dict | None:
+        """A failed act result if the simulator itself crashed (its crash
+        dialog dismissed since ``mark``, su.dismissed_mark, taken before the
+        first input), else None. The app is gone with it, so nothing is loaded
+        any more. A helper's crash (webkit, monkeydo) leaves the app up."""
+        ev = su.crash_noted(mark, app_only=True)
+        if ev is None:
+            return None
+        self.current = None
+        log.warning("act: the simulator crashed (%s); not re-sending",
+                    ev.get("process") or "crash dialog")
+        return {"ok": False, "confirmed": False, "attempts": attempts,
+                "reason": f"the simulator crashed during the gesture "
+                          f"({ev.get('process') or 'crash dialog dismissed'}); "
+                          f"the app is gone, so it was not re-sent"}
 
     def _note_display(self, img) -> None:
         """Tell the capture layer where the watch display is in ``img``, so a

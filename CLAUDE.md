@@ -149,6 +149,22 @@ cli.py  ──►  sim/client.py ──sim/transport.py (JSON lines)──►  s
   free (`_pick_prebuild`), and a build gives way to a higher-priority job whose
   lane chunk builds or seeds that tree. The build's budget is the LOAD's
   `max_s` (`protocol.prebuild_budget_s`), which `wait_budget` adds.
+  A LOAD of a given `--prg` inside a prebuilt tree is gated like a build of
+  it: it waits while one runs, and none starts while it pushes
+  (`_prg_tree_locked`, `_lane_prg_dir`). Trees are keyed by `_realdir`, the
+  on-disk spelling, so two cases of one checkout are one tree. The storage
+  journal names the checkout build (`load(origin=)`), not the private copy. A
+  stopping broker kills builds in flight (`TreeHandle`) — monkeyc runs in its
+  own session and would outlive it.
+* **A build only starts where the lane could have built.** A new prebuild
+  starts only while the broker holds the machine-wide `sim` lease and no user
+  hold is active (`_builds_allowed_locked`, `_pick_prebuild`): bin/ was only
+  ever rewritten under that lease. One already running when the lease goes or
+  a hold begins finishes. So there is no deadlock with "the lane never waits
+  on a build", a job waiting on its build counts as work: with nothing
+  runnable but a build pending (`_builds_waiting_locked`) the scheduler takes
+  the lease instead of going idle — and fails the queue, as for any job, if
+  someone else holds it past `CIQSIM_SIM_LEASE_TIMEOUT_S`.
 * **Defaults and budgets have one owner.** Session-call defaults live in the
   `SimSession` signatures (`_dispatch` forwards only keys a chunk carries);
   shared ones sit in `protocol.py`. Front-ends never pick a wait timeout:
@@ -238,7 +254,7 @@ the working tree is CRLF; git normalises on commit.
 · `CIQKIT_DEV_KEY` (developer key; default `~/.config/ciqkit/developer_key.der`)
 · `CIQKIT_APP_DIR` · `CIQKIT_SIGNING_DIR` (ciqkit.app's signing keychain)
 · `CIQKIT_APP_SIGN=adhoc` (tests) · `CIQKIT_BASH` · `CIQKIT_OCR_LANG` · `CIQSIM_TRANSPORT`
-· `CIQSIM_SOCK` · `CIQSIM_IDLE_EXIT_S` (600) · `CIQSIM_SIM_LEASE_TIMEOUT_S` ·
+· `CIQSIM_SOCK` · `CIQSIM_IDLE_EXIT_S` (1800) · `CIQSIM_SIM_LEASE_TIMEOUT_S` ·
 `CIQSIM_ZOMBIE_GRACE_S` (60) · `CIQSIM_BUILD_WORKERS` (2; `0` builds in the lane) · `CIQSIM_JOB_RETENTION_S` (900) · `CIQSIM_SHUTDOWN_GRACE_S` (20) ·
 `CIQKIT_SESSION_LABEL` · `CIQKIT_ON_HOLD` (`auto`|`wait`|`fail`, default `auto`: how CLI job commands treat a user hold) · `CIQKIT_PANEL` (`0` stops the broker starting the menu-bar/tray panel) · `CIQKIT_LOG_LEVEL` (`DEBUG` adds per-frame face-detector
 reasoning — first thing to enable when a screenshot comes out wrong) ·

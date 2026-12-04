@@ -202,7 +202,7 @@ def check_once() -> dict:
     System Settings, installing an SDK, moving off a VNC session -- and caching
     the failure meant they then had to work out that the fix had not taken
     because a background process was still holding a three-minute-old "no". The
-    broker lives for ten idle minutes, so that is ten minutes of every job
+    broker lives for thirty idle minutes, so that is half an hour of every job
     failing for a reason that has already been dealt with.
 
     Re-running costs a couple of subprocesses, and only on a path that is

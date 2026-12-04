@@ -258,7 +258,7 @@ def _now_iso() -> str:
     return _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def _git_info(path: str | None) -> dict:
+def git_info(path: str | None) -> dict:
     """sha + dirty flag of the checkout ``path`` lives in; {} outside git."""
     if not path:
         return {}
@@ -425,10 +425,22 @@ def _rotate(name: str, keep: int) -> list[str]:
 
 def snapshot(prg: str, *, kind: str, app: str | None = None,
              note: str | None = None, keep: int | None = None,
-             name: str | None = None) -> dict:
+             name: str | None = None, origin: str | None = None,
+             origin_git: dict | None = None) -> dict:
     """Copy ``prg``'s current sim storage into the journal. Returns the entry
     (with ``dir``). An app with no storage yet still gets an entry -- "it booted
-    on empty storage" is evidence too. ``name`` overrides :func:`resolve_name`."""
+    on empty storage" is evidence too. ``name`` overrides :func:`resolve_name`.
+
+    ``origin``: the build in the checkout that ``prg`` (the file pushed) is a
+    private copy of -- the broker's off-lane builds push one. The entry's git
+    provenance and ``prg`` then name the checkout, which outlives the copy;
+    ``pushed_prg`` names the copy, and ``prg_sha256`` is the pushed bytes, so
+    a later build over ``prg`` is told apart (see :func:`pin`).
+
+    ``origin_git``: the checkout's :func:`git_info` taken when the bytes were
+    built. Reading it here would describe the checkout at LOAD time instead:
+    a seed patched in, a commit or a branch switch since the build, a rewind
+    re-push long after."""
     how = "given"
     if name is None:
         name, how = resolve_name(prg)
@@ -445,13 +457,16 @@ def snapshot(prg: str, *, kind: str, app: str | None = None,
             shutil.copy2(os.path.join(src, rel), dst)
             files[rel] = {"size": os.path.getsize(dst), "sha256": _sha256(dst)}
         prg_abs = os.path.abspath(prg) if prg.lower().endswith(".prg") else None
+        origin_abs = os.path.abspath(origin) if origin else None
         entry = {
             "id": sid, "storage_name": name, "name_source": how, "app": app,
             "kind": kind, "time": _now_iso(), "note": note, "pinned": False,
-            "pinned_to": [], "prg": prg_abs,
+            "pinned_to": [], "prg": origin_abs or prg_abs,
+            "pushed_prg": prg_abs if origin_abs else None,
             "prg_uuid": prg_uuid(prg_abs) if prg_abs else None,
             "prg_sha256": _sha256(prg_abs) if prg_abs and os.path.isfile(prg_abs) else None,
-            "git": _git_info(prg_abs), "files": files, "empty": not files,
+            "git": (origin_git if origin_abs and origin_git is not None
+                    else git_info(origin_abs or prg_abs)), "files": files, "empty": not files,
             "ciq_log": log_mark(), "pid": os.getpid(), "t": time.time(),
         }
         _write_json(os.path.join(d, _ENTRY), entry)
@@ -557,8 +572,15 @@ def pin(entry: dict, dest: str | None = None, *, reason: str = "",
             with open(os.path.join(out, "crash-excerpt.yml"), "w") as fh:
                 fh.write(log_text)
         prg = entry.get("prg")
-        if prg and os.path.isfile(prg):
-            shutil.copy2(prg, os.path.join(out, os.path.basename(prg)))
+        # The bytes that were pushed: the private copy while it exists, else
+        # the checkout's build -- only if it still IS that build (a later
+        # build rewrites the same bin/ path).
+        for cand in (entry.get("pushed_prg"), prg):
+            if (cand and os.path.isfile(cand)
+                    and (not entry.get("pushed_prg") or not entry.get("prg_sha256")
+                         or _sha256(cand) == entry["prg_sha256"])):
+                shutil.copy2(cand, os.path.join(out, os.path.basename(cand)))
+                break
         # storage as the run left it -- the "after" half of the evidence
         name = entry["storage_name"]
         for rel in storage_files(name):
@@ -626,8 +648,10 @@ class StorageRun:
 
     def __init__(self, prg: str, *, kind: str, app: str | None = None,
                  artifacts: str | None = None, start: str = "fresh",
-                 quiet: bool = False):
-        self.prg, self.kind, self.app = prg, kind, app
+                 quiet: bool = False, origin: str | None = None,
+                 origin_git: dict | None = None):
+        self.prg, self.kind, self.app, self.origin = prg, kind, app, origin
+        self.origin_git = origin_git
         self.artifacts, self.start, self.quiet = artifacts, start, quiet
         self.entry: dict | None = None
         self.result: dict | None = None
@@ -639,7 +663,8 @@ class StorageRun:
 
     def begin(self, name: str | None = None) -> StorageRun:
         try:
-            self.entry = snapshot(self.prg, kind=self.kind, app=self.app, name=name)
+            self.entry = snapshot(self.prg, kind=self.kind, app=self.app, name=name,
+                                  origin=self.origin, origin_git=self.origin_git)
             if self.start != "keep":
                 r = reset(self.prg, None if self.start == "fresh" else self.start,
                           name=self.entry["storage_name"])

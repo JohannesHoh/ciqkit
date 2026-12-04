@@ -136,10 +136,12 @@ def _build_argv(cmd: str, app_dir: str) -> list[str]:
 
 
 def build(app_dir: str, device: str, timeout_s: float, build_cmd: str | None,
-          tests: bool) -> str:
+          tests: bool, *, tree_handle: _compat.TreeHandle | None = None) -> str:
     """Run the project's build and return the built .prg path.
 
     See :meth:`SimSession.build` for the freshness rules; defaults live there.
+    ``tree_handle`` lets another thread kill the build's process tree (a
+    stopping broker, see Broker._stop_prebuilds).
     """
     app_dir = os.path.abspath(app_dir)
     if not os.path.isdir(app_dir):
@@ -187,6 +189,7 @@ def build(app_dir: str, device: str, timeout_s: float, build_cmd: str | None,
         r = _compat.run_killing_tree(argv, cwd=app_dir, capture_output=True,
                                      encoding="utf-8", errors="replace",
                                      stdin=subprocess.DEVNULL, timeout=timeout_s,
+                                     tree_handle=tree_handle,
                                      **hidden_console_kwargs())
     except FileNotFoundError as exc:
         raise SimError(f"build command not executable: {cmd} ({exc})") from exc

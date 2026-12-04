@@ -24,10 +24,10 @@ import shutil
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .. import paths
-from .._compat import pid_alive
+from .._compat import TreeHandle, pid_alive
 
 log = logging.getLogger("ciqkit.sim.broker")
 
@@ -54,16 +54,22 @@ class Prebuild:
     job_id: str
     load_ix: int            # the LOAD chunk this build is for
     app_dir: str
-    tree: str               # realpath of app_dir: the per-tree lock's key
+    tree: str               # broker._realdir(app_dir): the per-tree lock's key
     device: str
     timeout_s: float
     state: str = WANT
     prg: str | None = None  # the private copy, once OK
+    origin: str | None = None  # what it was copied from: the build in the checkout
+    origin_git: dict | None = None  # the checkout's sha/dirty when it was built
     dir: str | None = None  # its directory (removed with the job)
     error: BaseException | None = None
     secs: float = 0.0       # how long the build + copy took
     discarded: bool = False  # the job is gone; drop the copy, build nothing
     retry_after: float = 0.0  # time.monotonic(): not before this (tree lock was held)
+    # Kills the build's process tree from another thread: a stopping broker
+    # does, rather than leave monkeyc (its own session) building after exit.
+    handle: TreeHandle = field(default_factory=TreeHandle)
+    reported: bool = False  # its secs went into a chunk's prebuild_s already
 
 
 def root() -> str:

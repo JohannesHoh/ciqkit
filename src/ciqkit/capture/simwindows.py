@@ -123,6 +123,10 @@ SIM_PROCESS_RE = re.compile(
     r"connect\s*iq|connectiq|simulator|monkeydo|monkeybrains|garmin|"
     r"webkit|web content|webpage", re.I)
 
+#: The simulator app itself (not a helper or the toolchain): only its crash
+#: means the loaded app is gone.
+SIM_APP_RE = re.compile(r"connect\s*iq|connectiq|simulator", re.I)
+
 _CRASH_RE = re.compile(
     r"[“\"']?(?P<proc>[^”\"'\n]+?)[”\"']?\s+"
     r"(?:quit unexpectedly|unexpectedly quit|closed because of a problem|"

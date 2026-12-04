@@ -9,9 +9,15 @@ Reads the INFO lines the broker writes:
   simulator restart done secs=<x.x>
 
 A LOAD's build is `build_s` when it built in the lane, `prebuild_s` when the
-off-lane pool built it first; both count as build time. Restarts are counted
-from the capture layer's "restarting the Connect IQ simulator" line, so a log
-from a broker that predates the reason line still counts them, as `unlogged`.
+off-lane pool built it first; both count as build time. A rewound LOAD that
+re-pushes its prebuilt copy logs no prebuild_s, so each build counts once.
+
+Restarts are counted as events: a `reason=` line opens one (the broker logs it
+before anything else), and the capture layer's "restarting the Connect IQ
+simulator" kill line and "restart done" line belong to the event open before
+them. A kill or done line with no reason before it is a restart from a broker
+that predates the reason line: counted, as `unlogged`. The kill line alone
+cannot be the count: it is skipped when the restart found no simulator to kill.
 
 Usage: python3 scripts/chunk_times.py [brokerd.log]   (default: runtime dir's brokerd.log)
 Stdlib only.
@@ -44,7 +50,9 @@ def summarise(lines) -> dict:
            "run_s": 0.0, "wait_s": 0.0, "rewinds": 0,
            "restart_reasons": defaultdict(int)}
     reasons = out["restart_reasons"]
-    started = done = 0
+    # The restart event in progress: None, "reason" (reason line seen), or
+    # "kill" (its kill line seen too, or an unlogged one's). A done line closes it.
+    event = None
     for line in lines:
         if "chunk done " in line:
             f = _fields(line)
@@ -65,19 +73,27 @@ def summarise(lines) -> dict:
             out["run_s"] += _num(f, "run_s")
             out["wait_s"] += _num(f, "wait_s")
             out["rewinds"] += int(_num(f, "rewinds"))
-        elif "simulator restart done " in line:
-            done += 1
-            out["restart_s"] += _num(_fields(line), "secs")
         elif "simulator restart reason=" in line:
+            # Always a new restart: one that failed logs no done line.
+            out["restarts"] += 1
             reasons[_fields(line).get("reason", "?")] += 1
+            event = "reason"
         elif "restarting the Connect IQ simulator" in line:
-            started += 1
-    # A restart that failed has no "done" line; a log cut mid-way may have the
-    # "done" without its start. The larger count is the closer one.
-    out["restarts"] = max(started, done)
-    unlogged = out["restarts"] - sum(reasons.values())
-    if unlogged > 0:
-        reasons["unlogged"] += unlogged
+            if event != "reason":
+                # No reason line before it: an older broker's restart (or a
+                # second kill with no done between: a failed restart, then
+                # another).
+                out["restarts"] += 1
+                reasons["unlogged"] += 1
+            event = "kill"
+        elif "simulator restart done " in line:
+            if event is None:
+                # A done with nothing open: an old broker's restart that found
+                # no simulator to kill, or a log cut mid-restart.
+                out["restarts"] += 1
+                reasons["unlogged"] += 1
+            event = None
+            out["restart_s"] += _num(_fields(line), "secs")
     return out
 
 

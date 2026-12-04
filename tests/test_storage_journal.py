@@ -307,3 +307,49 @@ def test_reapply_restores_the_start_state_without_a_new_entry(sim):
     run.reapply()
     assert storage.storage_files("CAP-VENU3") == []
     assert len(storage.list_snapshots("CAP-VENU3")) == n
+
+
+def test_a_private_copys_journal_names_the_checkout_build(sim, tmp_path, monkeypatch):
+    """The broker pushes a private copy of an off-lane build. Git provenance and
+    "prg" come from the checkout's build (``origin``); the pushed bytes are
+    what is pinned, and a later build over the checkout path is not."""
+    seen = []
+    monkeypatch.setattr(storage, "git_info", lambda p: seen.append(p) or {"sha": "abc"})
+    checkout = tmp_path / "proj" / "bin"
+    checkout.mkdir(parents=True)
+    origin = checkout / "cap-venu3.prg"
+    origin.write_bytes(b"build-1")
+    copy_dir = tmp_path / "private"
+    copy_dir.mkdir()
+    copy = copy_dir / "cap-venu3.prg"
+    copy.write_bytes(b"build-1")
+    e = storage.snapshot(str(copy), kind="load", origin=str(origin))
+    assert seen == [str(origin)] and e["git"] == {"sha": "abc"}
+    assert e["prg"] == str(origin) and e["pushed_prg"] == str(copy)
+    # The job ends (copy gone) and another build rewrites the checkout's file:
+    # the pin must not present that build as the one that crashed.
+    copy.unlink()
+    origin.write_bytes(b"build-2")
+    out = storage.pin(e, str(tmp_path / "pin"), reason="crash")
+    assert "cap-venu3.prg" not in os.listdir(out)
+    origin.write_bytes(b"build-1")
+    out = storage.pin(e, str(tmp_path / "pin2"), reason="crash")
+    assert _read(out, "cap-venu3.prg") == b"build-1"
+
+
+def test_a_private_copys_journal_keeps_the_git_state_taken_at_build(sim, tmp_path, monkeypatch):
+    """The checkout may be seeded, committed or switched between the build and
+    the LOAD (or a rewind's re-push): the entry carries what the build saw."""
+    monkeypatch.setattr(storage, "git_info",
+                        lambda p: {"sha": "at-load", "dirty": True})
+    origin = tmp_path / "proj" / "bin" / "cap-venu3.prg"
+    origin.parent.mkdir(parents=True)
+    origin.write_bytes(b"build-1")
+    copy = tmp_path / "cap-venu3.prg"
+    copy.write_bytes(b"build-1")
+    built = {"root": "r", "sha": "at-build", "dirty": False}
+    e = storage.snapshot(str(copy), kind="load", origin=str(origin), origin_git=built)
+    assert e["git"] == built
+    # No origin: the pushed file's own checkout is read, as before.
+    e = storage.snapshot(str(copy), kind="load", origin_git=built)
+    assert e["git"] == {"sha": "at-load", "dirty": True}

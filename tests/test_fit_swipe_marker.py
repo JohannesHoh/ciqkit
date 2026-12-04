@@ -652,3 +652,11 @@ def test_a_cold_launch_sets_the_phone_link_and_survives_its_failure(monkeypatch,
     monkeypatch.setattr(su, "find_sim_window", lambda: 7)
     monkeypatch.setattr(su, "default_phone_link", lambda: calls.append(2))
     assert simctl.ensure_simulator() == 7 and calls == [1]   # a running sim is left alone
+
+
+@pytest.mark.parametrize("kind", [ChunkKind.LOAD, ChunkKind.TEST_BATCH])
+def test_validate_job_rejects_a_non_string_prg_beside_a_valid_app_dir(kind):
+    # The scheduler thread calls os.path.abspath(prg) outside any chunk worker:
+    # `prg: 7` beside a good app_dir used to pass and kill the scheduler.
+    bad = Chunk(kind, {"prg": 7, "app_dir": "/tmp/x"})
+    assert any("prg must be a string" in e for e in proto.validate_job(Job(app="a", chunks=[bad])))

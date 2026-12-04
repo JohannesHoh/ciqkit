@@ -403,7 +403,7 @@ TOOLS = [
 # ── tool dispatch ─────────────────────────────────────────────────────────────
 def _call_tool(name: str, args: dict) -> str:
     # Looking at the queue must not create one. With autospawn these three would
-    # boot a broker that then idles for ten minutes, so an agent that merely
+    # boot a broker that then idles for half an hour, so an agent that merely
     # checked status has silently started a daemon.
     if name in ("ciqsim_status", "ciqsim_bump", "ciqsim_cancel", "ciqsim_wait"):
         c = Client(autospawn=False)
