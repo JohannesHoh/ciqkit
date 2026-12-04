@@ -16,7 +16,8 @@ import os
 from dataclasses import dataclass
 
 from .protocol import (CHUNK_BUDGETS, DEFAULT_SHOT_SETTLE_S, E_WAIT_TIMEOUT, Chunk, ChunkKind,
-                       Job, JobState, Priority, error_code, validate_job)
+                       Job, JobState, Priority, error_code, prebuild_budget_s,
+                       validate_job)
 
 
 class JobError(ValueError):
@@ -289,8 +290,11 @@ def test_chunks(*, project, device, prg=None, max_s=None) -> list:
 
 
 # How long a front-end waits beyond the job's own worst case: time queued behind
-# or preempted by other jobs, and a rewind that replays LOAD and its gestures.
-QUEUE_SLACK_S = 300.0
+# or preempted by other jobs, a rewind that replays LOAD and its gestures, and
+# the queue for the build pool and the project's tree lock behind other jobs'
+# builds of the same app (a build is budgeted once, below, not once per job
+# ahead of this one).
+QUEUE_SLACK_S = 600.0
 
 
 def wait_budget(job: Job) -> float:
@@ -302,7 +306,10 @@ def wait_budget(job: Job) -> float:
     a seed or steps), so a slow but healthy build came back as a timeout while
     the job kept running and holding the simulator.
     """
-    return sum(c.max_s for c in job.chunks) + QUEUE_SLACK_S
+    # The LOAD's build runs off the lane before the LOAD chunk, outside every
+    # chunk budget (protocol.prebuild_budget_s).
+    return (sum(c.max_s for c in job.chunks) + prebuild_budget_s(job)
+            + QUEUE_SLACK_S)
 
 
 def make_job(*, app, device, priority=Priority.NORMAL, label="", chunks,

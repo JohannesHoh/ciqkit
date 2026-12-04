@@ -407,7 +407,7 @@ def test_a_chunk_timing_out_under_a_hold_is_kept_and_the_simulator_not_restarted
                 raise hold.SimulatorHeld(hold.current())
             return super().act(*a, **k)
 
-        def restart(self):
+        def restart(self, *a, **kw):
             Slow.restarts += 1
             return {"ok": True}
 

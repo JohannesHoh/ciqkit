@@ -131,6 +131,29 @@ def app_identity(app: str, project: str | None = None,
     return f"{os.path.realpath(root) if root else ''}::{app}"
 
 
+# Why the simulator was restarted -- the `reason=` of the
+# "simulator restart reason=..." log line and of a chunk result's `restarts`:
+#   load-unverified  a push did not prove a loaded app (detail: what the last
+#                    look saw -- unchanged / blank / loader-stuck / no-frame /
+#                    no-baseline / unstable -- see _verify_loaded)
+#   fit-locked       the running app held the FIT panel's activity timer
+#   chunk-timeout    a chunk's worker outlived max_s (the broker's zombie reap)
+#   peek-timeout     a viewer's screen grab outlived its budget (likewise)
+RESTART_REASONS = ("load-unverified", "fit-locked", "chunk-timeout", "peek-timeout")
+
+# A first push whose every look so far is the PRE-PUSH screen, unchanged and
+# not blank, stops waiting after this many seconds (plus monkeydo's probe
+# time) instead of the full 42 s verify window. That screen carries no proof
+# -- a push of the build already on screen re-shows it pixel for pixel on
+# macOS, and Connect IQ's loader is not always caught in between -- and the
+# restart it ends in is ~6.5 s (measured 2026-12-04), after which the
+# watchface baseline does prove the load. Waiting the rest of the 42 s only
+# delayed the same restart. A push that is merely slow shows the loader or a
+# changed frame first, which ends this shortcut; and only attempt 1 takes it,
+# so a simulator that really is slow still gets the full window twice.
+UNCHANGED_GIVE_UP_S = 15.0
+
+
 def _check_prg(prg) -> None:
     """Refuse a .prg path that is not there.
 
@@ -167,6 +190,10 @@ class SimSession:
         # of putting a second grab beside the chunk. One tuple assignment, so a
         # reader on another thread never sees half of it.
         self.last_frame = None
+        # Restart bookkeeping (see restart): the broker sets restart_job to the
+        # running chunk's job id and gives each chunk a fresh restart_log.
+        self.restart_job: str | None = None
+        self.restart_log: list = []
 
     # ── launch ────────────────────────────────────────────────────────────────
     def ensure(self, project: str = ".") -> dict:
@@ -358,7 +385,7 @@ class SimSession:
                 # still playing) holds the activity timer. A fresh simulator
                 # runs no app, so the panel is free there.
                 log.info("FIT panel locked by the running app; restarting the simulator")
-                self.restart()
+                self.restart("fit-locked", detail=pr.get("reason") or "")
                 self.ensure(project or ".")
                 pr = su.prime_fit_source(self._prime_fit)
             if not pr.get("ok"):
@@ -386,10 +413,11 @@ class SimSession:
             pushed_at = time.time()
             token_before = _safe(su.device_token)
             probe_s = self._push(device, prg)
-            ok, confirmed, how = self._verify_loaded(before_sig,
-                                                     timeout=42.0 + probe_s,
-                                                     anchor=anchor,
-                                                     token_before=token_before)
+            ok, confirmed, how = self._verify_loaded(
+                before_sig, timeout=42.0 + probe_s, anchor=anchor,
+                token_before=token_before,
+                unchanged_give_up_s=(UNCHANGED_GIVE_UP_S + probe_s
+                                     if attempt == 1 else None))
             if ok and not relearned and self._storage_run is not None \
                     and _safe(self._storage_run.after_push, pushed_at) is False:
                 # Same app UUID already installed under another name: the
@@ -413,8 +441,11 @@ class SimSession:
                 # looks exactly like a wedged simulator. Killing it then would
                 # pull it out from under the person who just took it.
                 _hold.check()
-                # Escalate: a wedged sim won't recover from another monkeydo alone.
-                self.restart()
+                # Escalate: a wedged sim won't recover from another monkeydo
+                # alone, and an unchanged screen gives the retry no baseline
+                # to prove a change against -- a fresh simulator does.
+                self.restart("load-unverified",
+                             detail=f"attempt={attempt} saw={how} app={app}")
                 before_sig = self._safe_sig()
         self.current = None
         cover = su.peek_occluders()
@@ -550,7 +581,7 @@ class SimSession:
         return r
 
     def _verify_loaded(self, before_sig, timeout: float, anchor=None,
-                       token_before=None):
+                       token_before=None, unchanged_give_up_s: float | None = None):
         """Poll until the app is loaded. Three layered signals, strongest first:
 
           1. frame-diff GATE (cheap): the round face changed from the pre-push
@@ -569,7 +600,15 @@ class SimSession:
         evidence that actually carried the decision -- "anchor", "loader-seen",
         "push-seen" (Windows: the device panel was re-created since the push)
         or "frame-changed" -- so a caller can tell a proven load from a merely
-        plausible one."""
+        plausible one. On failure ``how`` says what the last look saw instead:
+        "unchanged" (the pre-push screen), "blank", "loader-stuck", "no-frame"
+        (no capture), "no-baseline" (an app-like frame, but nothing to prove a
+        change against) or "unstable" (app frames that never held still).
+
+        ``unchanged_give_up_s``: fail early, as "unchanged", when every look
+        that long after the start has been the pre-push screen and nothing
+        else -- see UNCHANGED_GIVE_UP_S. It never accepts anything; it only
+        stops waiting for a proof the attempt is not going to get."""
         started = time.time()
         deadline = started + timeout
         hard_deadline = started + timeout * 2   # cap on loading-screen patience
@@ -581,6 +620,8 @@ class SimSession:
         # without the frame diff, instead of timing out into a restart.
         push_seen = False
         stable_need = 2.5 if anchor else 0.6   # give OCR a few polls to catch up
+        saw = "no-frame"        # what the last look showed, for a failure
+        only_unchanged = True   # every look so far was the pre-push screen
         while time.time() < deadline:
             try:
                 su.dismiss_modal_dialogs(verbose=False)
@@ -598,12 +639,14 @@ class SimSession:
                 # that is about to finish, so wait longer instead, up to a hard
                 # cap so a genuinely stuck load still fails.
                 saw_loader = True
+                saw, only_unchanged = "loader-stuck", False
                 deadline = min(hard_deadline, time.time() + 15.0)
                 good_at = None
                 time.sleep(0.5)
                 continue
             if img is not None and self._is_app_frame(img, before_sig,
                                                       saw_loader or push_seen):
+                saw, only_unchanged = "unstable", False
                 if anchor and ocr.contains_any(img, anchor) is True:
                     return True, True, "anchor"           # certain: right screen
                 if good_at is None:
@@ -614,8 +657,28 @@ class SimSession:
                     return True, (False if anchor else None), how
             else:
                 good_at = None
+                saw = self._why_not_app(img, before_sig)
+                if saw != "unchanged" or push_seen:
+                    only_unchanged = False
+                elif (only_unchanged and unchanged_give_up_s is not None
+                        and time.time() - started >= unchanged_give_up_s):
+                    log.info("load: still the pre-push screen after %.0fs, with no "
+                             "loader seen; giving up on this push",
+                             time.time() - started)
+                    return False, False, "unchanged"
             time.sleep(0.5)
-        return False, False, "none"
+        return False, False, saw
+
+    def _why_not_app(self, img, before_sig) -> str:
+        """Why ``img`` (not the loader) did not pass _is_app_frame without the
+        loader: the failure slugs of _verify_loaded. Diagnostic only."""
+        if img is None:
+            return "no-frame"
+        if self._is_blank(img):
+            return "blank"
+        if before_sig is None:
+            return "no-baseline"
+        return "unchanged"
 
     def _is_app_frame(self, img, before_sig, saw_loader: bool = False) -> bool:
         return _verify.is_app_frame(
@@ -1766,7 +1829,8 @@ class SimSession:
         except Exception:
             return False
 
-    def restart(self) -> dict:
+    def restart(self, reason: str = "unspecified", detail: str = "",
+                job: str | None = None) -> dict:
         """Kill and relaunch the simulator.
 
         Every failure leaves here as a SimError. This is called from the
@@ -1774,8 +1838,29 @@ class SimSession:
         ``except Exception``; a SystemExit escaping from the capture layer
         would kill that thread outright and leave a daemon that accepts jobs
         it will never run.
+
+        ``reason`` is a slug (RESTART_REASONS) logged before the kill, with the
+        job it happened for (``job``, else the broker's ``restart_job``), and
+        appended with its duration to ``restart_log``, which the broker hands
+        out per chunk and attaches to the chunk's result. A week of logs that
+        said only "restarting the Connect IQ simulator" 117 times could not
+        tell a wedged simulator from a load that simply had no proof.
         """
         _hold.check()   # before anything touches the window
+        log.info("simulator restart reason=%s job=%s detail=%s", reason,
+                 job or getattr(self, "restart_job", None) or "-",
+                 " ".join(str(detail).split()) or "-")
+        t0 = time.monotonic()
+        try:
+            return self._restart()
+        finally:
+            # Recorded on failure too: a restart that failed still cost its time.
+            rl = getattr(self, "restart_log", None)
+            if rl is not None:
+                rl.append({"reason": reason,
+                           "secs": round(time.monotonic() - t0, 1)})
+
+    def _restart(self) -> dict:
         # A relaunch can bring Settings > Connection Type > BLE back as
         # "Connected". With no ADB behind it, the app's first phone call raises
         # the "no data connection" system alert, which freezes the simulator (a

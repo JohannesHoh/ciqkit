@@ -73,13 +73,32 @@ app's first screen with the remaining gestures aimed at somewhere they were
 never meant to go. The chunk's budget scales with the number of steps.
 
 A waiting job ages toward more-urgent (one tier per 45 s), so a stream of
-urgent work cannot starve a batch job forever.
+urgent work cannot starve a batch job forever. Between jobs of the same
+(aged) tier, the one whose own push is still the app on the simulator goes
+first — it resumes without a rewind — and then the oldest. That preference
+only breaks a tie: a more urgent job still goes first, a job it holds back
+wins outright once it has waited one tier longer, and among jobs aged all the
+way to the floor it is plain first come, first served.
 
 When an urgent job displaces a running one, the displaced job goes to `paused`
 and resumes at its next chunk. If the intervening job pushed another app (or
-another build of this one), it instead rewinds to its own load — rebuilding,
-not re-pushing a shared output file — and replays the gestures after it, so it
-is back on the screen it had reached before it shoots.
+another build of this one), it instead rewinds to its own load — re-pushing its
+own build, never the project's shared `bin/` output — and replays the gestures
+after it, so it is back on the screen it had reached before it shoots.
+
+A job that builds its app (no `--prg`) builds it **beside the simulator**, not
+on it: the build starts when the job is queued, on one of
+`CIQSIM_BUILD_WORKERS` (2) build threads, while other jobs keep the simulator
+busy. A job whose build is still running simply waits its turn without holding
+anyone up. Builds of one project run one at a time (they share `bin/`), and
+each job's `.prg` is copied into a private directory under the runtime dir —
+removed when the job ends — so its rewinds re-push exactly that build. A build
+failure fails the job just as before. Two kinds still build inside the job, on
+the simulator's time: a load that follows a seed in the same job (it must
+compile that seed in), and `sim test`. A project's build waits while another
+job's seed is patched into it, and a seed waits for a build of its project
+already running. Queued builds start in job-priority order (an urgent job's
+build goes ahead of earlier batch builds of the same project). `CIQSIM_BUILD_WORKERS=0` builds everything inside the job.
 
 ## Load verification
 
@@ -107,8 +126,8 @@ and then **either** of these:
 * the **face differs from the pre-push frame** (a brightness signature, so it
   works on a white QR page and a dark menu alike).
 
-If no pre-push frame could be captured, any non-blank, non-loader frame is
-accepted — there is nothing to compare against.
+If no pre-push frame could be captured, the second leg is *missing*, not
+satisfied: the load then needs the loader or an anchor, and fails otherwise.
 
 **`--anchor` is a fourth, stronger signal, and the only one that identifies
 *which* screen you are looking at.** When OCR finds the text, the load is
@@ -118,8 +137,21 @@ the result reports `anchor_confirmed: false`. The anchor strengthens
 confidence; it does not gate the load. With no OCR backend installed, anchors
 are skipped entirely.
 
-Failure escalates: re-push, then kill and relaunch the simulator, up to three
-attempts.
+A push that proves nothing within 42 s is followed by a simulator restart and
+a fresh push, up to three attempts. On the first attempt, a screen that stays
+exactly the pre-push one — never blank, never the loader, never anything else
+— for 15 s ends the wait early: that is what a re-push of the build already on
+screen looks like when the loader is missed, no proof is coming, and a
+restart (about 6.5 s, measured) gives the next push a watchface to differ
+from. It never accepts anything; it only stops waiting sooner.
+
+Every restart logs why, before it starts — `simulator restart reason=<slug>
+job=<id> detail=...` in `brokerd.log` — and the chunk it happened in carries
+`restarts: [{"reason", "secs"}]` in its result. Reasons: `load-unverified`
+(detail `saw=` names what the last look showed: `unchanged`, `blank`,
+`loader-stuck`, `no-frame`, `no-baseline`, `unstable`), `fit-locked`,
+`chunk-timeout` and `peek-timeout`. `python3 scripts/chunk_times.py` counts
+them by reason.
 
 ## Commands
 
@@ -770,11 +802,13 @@ app not running.
 * An app whose first screen is pixel-identical to the watchface behind it
   cannot be told apart by the frame diff.
 * **macOS: a cold push of an unchanged build costs one simulator restart.** If the
-  simulator is already showing exactly the screen the push will produce, and
-  the broker has no memory of having loaded it (a fresh daemon), the frame
-  never changes and Connect IQ does not always re-show its loading screen, so
-  the two signals are exhausted. The broker escalates to a restart and gets it
-  right on the second attempt — correct, but roughly 40 s slower.
+  simulator is already showing exactly the screen the push will produce — a
+  fresh daemon, or any job's freshly built load of the app another job left on
+  its first screen, since a fresh build is always pushed — the frame never
+  changes and the loading screen is not always caught, so neither signal
+  arrives. The first attempt gives up after 15 s of an unchanged screen
+  (it used to wait the full 42 s), restarts the simulator (~6.5 s) and gets it
+  right on the second attempt: about 25 s slower than a warm load.
 
   Measured on one project: first capture after a broker restart 87 s (two
   attempts); the next capture 5.7 s (warm path). Leaving the daemon running

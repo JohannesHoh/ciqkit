@@ -564,3 +564,69 @@ def test_a_missing_prg_is_not_shot_warm(session, tmp_path):
     with pytest.raises(SimError, match="does not exist"):
         session._load("app", str(tmp_path / "Nope.prg"), "venu3", None,
                       False, 3, None, "fresh")
+
+
+def _unchanged_screen(session, monkeypatch, clock):
+    """Every look is the pre-push screen: not blank, not the loader, the same
+    signature as the baseline. ``clock`` is a one-item list of fake seconds."""
+    import ciqkit.sim.session as mod
+    monkeypatch.setattr(session, "_safe_capture", lambda **_kw: object())
+    monkeypatch.setattr(session, "_is_loading_screen", lambda img: False)
+    monkeypatch.setattr(session, "_is_blank", lambda img: False)
+    monkeypatch.setattr(session, "_is_app_frame", lambda *a, **k: False)
+    monkeypatch.setattr("ciqkit.sim.session.su.dismiss_modal_dialogs",
+                        lambda **k: None)
+    monkeypatch.setattr(mod.time, "time", lambda: clock[0])
+
+    def sleep(s):
+        clock[0] += s
+    monkeypatch.setattr(mod.time, "sleep", sleep)
+
+
+def test_an_unchanged_screen_gives_up_early_but_never_passes(session, monkeypatch):
+    """A push of the build already on screen re-shows it pixel for pixel: no
+    proof will come, so attempt 1 stops waiting at the give-up mark instead of
+    the full window -- and still reports a failure, never a load."""
+    clock = [1000.0]
+    _unchanged_screen(session, monkeypatch, clock)
+    ok, _c, how = session._verify_loaded(before_sig=(1, 2), timeout=42,
+                                         unchanged_give_up_s=15)
+    assert (ok, how) == (False, "unchanged")
+    assert 15 <= clock[0] - 1000.0 < 17
+    # Without the give-up (attempts 2 and 3) it waits the whole window.
+    clock[0] = 1000.0
+    ok, _c, how = session._verify_loaded(before_sig=(1, 2), timeout=42)
+    assert (ok, how) == (False, "unchanged") and clock[0] - 1000.0 >= 42
+
+
+def test_any_other_look_cancels_the_early_give_up(session, monkeypatch):
+    """A blank flash (or the loader, or no frame) means the push is doing
+    something: the attempt keeps its full window, and says what it saw last."""
+    clock = [1000.0]
+    _unchanged_screen(session, monkeypatch, clock)
+    looks = iter([True] + [False] * 1000)
+    monkeypatch.setattr(session, "_is_blank", lambda img: next(looks))
+    ok, _c, how = session._verify_loaded(before_sig=(1, 2), timeout=42,
+                                         unchanged_give_up_s=15)
+    assert (ok, how) == (False, "unchanged") and clock[0] - 1000.0 >= 42
+
+
+def test_a_failed_verify_names_what_it_saw(session, monkeypatch):
+    clock = [1000.0]
+    _unchanged_screen(session, monkeypatch, clock)
+    monkeypatch.setattr(session, "_is_blank", lambda img: True)
+    assert session._verify_loaded(before_sig=(1, 2), timeout=5)[2] == "blank"
+    monkeypatch.setattr(session, "_safe_capture", lambda **_kw: None)
+    assert session._verify_loaded(before_sig=(1, 2), timeout=5)[2] == "no-frame"
+
+
+def test_a_restart_logs_its_reason_and_records_it(session, monkeypatch, caplog):
+    import logging
+    monkeypatch.setattr(SimSession, "_restart", lambda self: {"ok": True})
+    session.restart_job, session.restart_log = "job1", []
+    with caplog.at_level(logging.INFO, logger="ciqkit.sim"):
+        session.restart("load-unverified", detail="attempt=1 saw=unchanged app=x")
+    assert ("simulator restart reason=load-unverified job=job1 "
+            "detail=attempt=1 saw=unchanged app=x") in caplog.text
+    assert [r["reason"] for r in session.restart_log] == ["load-unverified"]
+    assert isinstance(session.restart_log[0]["secs"], float)

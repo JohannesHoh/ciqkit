@@ -442,3 +442,16 @@ def test_op_exits_1_when_a_nested_reach_step_failed():
             {"kind": "reach", "result": {"ok": True, "steps": [{"ok": True}, {"ok": ok}]}}]}}
     assert jobs.verdict(res(True), jobs.OP).exit_code == 0
     assert jobs.verdict(res(False), jobs.OP).exit_code == 1
+
+
+def test_the_wait_covers_the_off_lane_build(project):
+    """The first LOAD's build runs before the LOAD chunk, outside every chunk
+    budget, so the wait must add it; a LOAD that builds nothing adds nothing."""
+    built = jobs.make_job(app="a", device="venu3", chunks=jobs.screen_chunks(
+        project=str(project), device="venu3", name="h"))
+    assert proto.prebuild_budget_s(built) == built.chunks[0].max_s
+    assert jobs.wait_budget(built) == (sum(c.max_s for c in built.chunks)
+                                       + built.chunks[0].max_s + jobs.QUEUE_SLACK_S)
+    seeded = jobs.make_job(app="a", device="venu3", chunks=jobs.screen_chunks(
+        project=str(project), device="venu3", name="h", seed={"X": "1"}))
+    assert proto.prebuild_budget_s(seeded) == 0

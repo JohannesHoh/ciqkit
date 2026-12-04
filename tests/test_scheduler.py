@@ -13,6 +13,8 @@ import time
 import pytest
 
 from ciqkit.sim import broker as broker_mod
+from ciqkit.sim import builder as builder_mod
+from ciqkit.sim import prebuild as prebuild_mod
 from ciqkit.sim import protocol as proto
 from ciqkit.sim.broker import Broker
 from ciqkit.sim.protocol import Job, Chunk, ChunkKind, Priority, JobState, Op
@@ -23,7 +25,17 @@ broker_mod.leaselib = None  # no real 'sim' lease in unit tests
 
 class FakeSession:
     """Records the order chunks execute in; small sleeps make timing realistic."""
+    latest = None              # the fake the fake builder below reports to
+
     def __init__(self):
+        FakeSession.latest = self
+        # Builds off the lane go to sim/builder.py, not here (see fake_builder):
+        # (app_dir, device, seeded at build time), and each one's (start, end).
+        self.prebuilds = []
+        self.prebuild_spans = []
+        self.prebuild_s = 0.0
+        self.prebuild_fails = None     # an error message, to fail every build
+        self.seed_at = []              # when each seed landed
         self.current = None
         self.log = []          # list of (job_label, kind)
         self.lock = threading.Lock()
@@ -93,6 +105,8 @@ class FakeSession:
 
     def seed(self, app_dir, consts=None, patches=None, force=False):
         self._rec("SEED")
+        with self.lock:
+            self.seed_at.append(time.time())
         time.sleep(self.seed_s)
         with self.lock:
             self.seeds += 1
@@ -120,7 +134,7 @@ class FakeSession:
     def healthy(self):
         return True
 
-    def restart(self):
+    def restart(self, *a, **kw):
         with self.lock:
             self.restarts += 1
         self.current = None
@@ -128,6 +142,33 @@ class FakeSession:
 
     def _capture(self):
         return None
+
+
+@pytest.fixture(autouse=True)
+def fake_builder(monkeypatch, tmp_path):
+    """The broker builds off the lane by calling sim/builder.py directly (never
+    the session), so that is what is faked: it writes a real .prg -- the broker
+    copies it into the job's private dir -- named like a real build's output."""
+    n = [0]
+
+    def build(app_dir, device, timeout_s, build_cmd, tests):
+        fake = FakeSession.latest
+        t0 = time.time()
+        with fake.lock:
+            n[0] += 1
+            k = n[0]
+            fake.prebuilds.append((app_dir, device, fake.seeded))
+        time.sleep(fake.prebuild_s)
+        with fake.lock:
+            fake.prebuild_spans.append((t0, time.time()))
+        if fake.prebuild_fails:
+            raise broker_mod.SimError(fake.prebuild_fails)
+        out = tmp_path / f"build-{k}" / "bin"
+        out.mkdir(parents=True)
+        prg = out / (os.path.basename(app_dir.rstrip("/\\")) + ".prg")
+        prg.write_bytes(f"{app_dir}|{device}|{k}".encode())
+        return str(prg)
+    monkeypatch.setattr(builder_mod, "build", build)
 
 
 def _mk(app, label, prio, n_acts):
@@ -662,7 +703,7 @@ def test_a_systemexit_from_the_session_does_not_silently_kill_the_scheduler():
     """
     b, fake, th = _run_broker()
 
-    def boom():
+    def boom(*a, **kw):
         raise SystemExit(1)
     fake.restart = boom
     # A chunk that blows its max_s hands its worker to the reaper, which
@@ -750,8 +791,11 @@ def test_another_jobs_build_of_a_seeded_tree_waits_for_the_restore():
     assert _wait_done(b, plain.id).state == JobState.DONE
     assert _wait_done(b, seeded.id).state == JobState.DONE
     b.handle({"op": Op.SHUTDOWN})
-    assert ("plain", False) in fake.builds and ("plain", True) not in fake.builds, \
-        f"the unseeded job built the other job's seeded tree: {fake.builds}"
+    # The plain job's build runs off the lane; it was held back until the
+    # restore, so it never saw the seed.
+    assert fake.prebuilds == [("/tmp/projP", "venu3", False)], \
+        f"the unseeded job built the other job's seeded tree: {fake.prebuilds}"
+    assert all(label == "seeded" for (label, _s) in fake.builds), fake.builds
 
 
 def test_a_seeded_tree_does_not_hold_up_unrelated_work():
@@ -834,20 +878,13 @@ def test_a_resumed_job_replays_its_navigation_before_the_shot():
     assert [r["kind"] for r in j.results] == ["load", "reach", "shot"], j.results
 
 
-def test_a_reload_rebuilds_instead_of_pushing_the_shared_output_path():
+def test_a_rewind_pushes_the_jobs_own_build_not_the_shared_output_path():
     """bin/NAME.prg is the same path for every device and every job. Caching it
     on the LOAD meant a resumed job pushed whatever was built there LAST -- here
-    another job's fr965 build into a venu3 session."""
+    another job's fr965 build into a venu3 session. Each job's build is copied
+    into its own private dir, and a rewind re-pushes that copy: no rebuild."""
     b, fake, _ = _run_broker()
     fake.act_s_by_label["venu"] = 0.3
-    n = [0]
-
-    def build(app_dir, device="venu3", **k):
-        n[0] += 1
-        with fake.lock:
-            fake.builds.append((fake._label, fake.seeded))
-        return f"/tmp/projP/bin/{fake._label}-{device}-{n[0]}.prg"
-    fake.build = build
     venu = Job(app="appP", label="venu", priority=Priority.BATCH, chunks=[
         Chunk(ChunkKind.LOAD, {"app_dir": "/tmp/projP", "project": "/tmp/projP",
                                "device": "venu3"}, expected_s=0.1, max_s=5),
@@ -863,10 +900,19 @@ def test_a_reload_rebuilds_instead_of_pushing_the_shared_output_path():
     ])
     b.handle({"op": Op.SUBMIT, "job": fr.to_dict()})
     _wait_done(b, fr.id)
-    assert _wait_done(b, venu.id).state == JobState.DONE
+    j = _wait_done(b, venu.id)
+    assert j.state == JobState.DONE, j.error
+    assert j.rewinds == 1
     b.handle({"op": Op.SHUTDOWN})
-    assert fake.pushes[-1] == ("venu", "/tmp/projP/bin/venu-venu3-3.prg"), \
-        f"the resumed job did not push a fresh build of its own: {fake.pushes}"
+    venu_pushes = [prg for (label, prg) in fake.pushes if label == "venu"]
+    assert len(venu_pushes) == 2 and venu_pushes[0] == venu_pushes[1], fake.pushes
+    assert [d for (_a, d, _s) in fake.prebuilds] == ["venu3", "fr965"], \
+        f"the rewind rebuilt instead of re-pushing its own build: {fake.prebuilds}"
+    assert fake.builds == [], f"a build ran in the lane: {fake.builds}"
+    fr_push = next(prg for (label, prg) in fake.pushes if label == "fr")
+    assert fr_push != venu_pushes[0]
+    assert os.path.basename(venu_pushes[0]) == "projP.prg", \
+        "the copy must keep the build's name: storage is keyed on it"
 
 
 def test_a_bumped_job_whose_reload_would_build_a_seeded_tree_waits():
@@ -899,9 +945,11 @@ def test_a_bumped_job_whose_reload_would_build_a_seeded_tree_waits():
     assert _wait_done(b, plain.id).state == JobState.DONE
     assert _wait_done(b, seeded.id).state == JobState.DONE
     b.handle({"op": Op.SHUTDOWN})
-    assert ("plain", True) not in fake.builds, \
-        f"the bumped job rebuilt the other job's seeded tree: {fake.builds}"
-    assert fake.builds.count(("plain", False)) == 2, fake.builds
+    # Its rewind re-pushed its own prebuilt copy, made before the seed went
+    # in -- it built nothing while the seed was live.
+    assert ("plain", True) not in fake.builds and ("plain", False) not in fake.builds, \
+        f"the bumped job rebuilt the tree in the lane: {fake.builds}"
+    assert fake.prebuilds == [("/tmp/projP", "venu3", False)], fake.prebuilds
 
 
 def test_a_job_does_not_rewind_to_a_load_it_just_ran():
@@ -1059,6 +1107,9 @@ def _seeded_then_cancelled(fake, app_dir):
     test plays the scheduler's steps itself, so the window between CANCEL and
     the restore -- narrow in the live loop -- is held open."""
     b = Broker(session=fake)
+    # Prebuilding off (CIQSIM_BUILD_WORKERS=0): these tests play the
+    # scheduler's steps by hand, and a build in the pool is not one of them.
+    b._pool = None
     owner = Job(app="appP", label="owner", priority=Priority.BATCH, chunks=[
         Chunk(ChunkKind.SEED, {"app_dir": app_dir, "consts": {"SEED_A": "true"}},
               expected_s=0.1, max_s=5),
@@ -1258,6 +1309,7 @@ def _unowned_failing_seed(tmp_path, n_gated):
 
     fake = S()
     b = Broker(session=fake)
+    b._pool = None     # prebuilding off: see _seeded_then_cancelled
     owner = Job(app="appO", label="owner", priority=Priority.BATCH, chunks=[
         Chunk(ChunkKind.SEED, {"app_dir": str(tmp_path), "consts": {"SEED_A": "true"}},
               expected_s=0.01, max_s=5)])
@@ -1383,7 +1435,7 @@ def test_a_restart_that_cannot_be_stopped_stops_the_broker(monkeypatch):
     b, fake, th = _run_broker()
     release = threading.Event()
 
-    def stuck_restart():
+    def stuck_restart(*a, **kw):
         release.wait(5)
         return {"ok": True}
     fake.restart = stuck_restart
@@ -1585,3 +1637,394 @@ def test_a_wedged_restore_answers_wait_not_ok(tmp_path, monkeypatch):
         assert fake.seeded and out["ok"] is False
     finally:
         release.set()
+
+
+# ── timing: one log line per chunk, durations in the job's status ────────────
+
+def test_every_chunk_logs_its_time_and_the_job_reports_it(caplog):
+    import logging
+    caplog.set_level(logging.INFO, logger="ciqkit.sim.broker")
+    b, fake, _ = _run_broker()
+    job = Job(app="appT", label="timed", priority=Priority.NORMAL, chunks=[
+        Chunk(ChunkKind.LOAD, {"app_dir": "/tmp/projT", "device": "venu3"},
+              expected_s=0.1, max_s=5),
+        Chunk(ChunkKind.ACT, {}, expected_s=0.1, max_s=5),
+    ])
+    b.handle({"op": Op.SUBMIT, "job": job.to_dict()})
+    assert _wait_done(b, job.id, timeout=5).state == JobState.DONE
+    b.handle({"op": Op.SHUTDOWN})
+    msgs = [r.getMessage() for r in caplog.records]
+    load = next(m for m in msgs if m.startswith("chunk done") and "kind=load" in m)
+    assert f"job={job.id} ix=0" in load and "ok=true" in load
+    # Built off the lane (prebuild_s); the push itself is load_s.
+    assert "prebuild_s=" in load and "load_s=" in load
+    assert any(m.startswith("chunk done") and "ix=1" in m and "kind=act" in m
+               for m in msgs)
+    done = next(m for m in msgs if m.startswith("job done"))
+    assert f"job={job.id}" in done and "rewinds=0" in done and "wait_s=" in done
+    j = b.handle({"op": Op.WAIT, "job_id": job.id, "timeout_s": 1})["job"]
+    assert j["run_s"] > 0 and j["rewinds"] == 0
+    assert "secs" in j["results"][0] and "prebuild_s" in j["results"][0]
+    import json
+    json.dumps(j)
+    # server-owned: a client cannot set them
+    back = Job.from_dict({**job.to_dict(), "run_s": 99, "rewinds": 9})
+    assert back.run_s == 0 and back.rewinds == 0
+
+
+# ── builds off the lane (sim/prebuild.py) ─────────────────────────────────────
+
+def _built_job(label, prio, app_dir, n_acts=1, device="venu3"):
+    return Job(app="appB", label=label, priority=prio, chunks=[
+        Chunk(ChunkKind.LOAD, {"app_dir": app_dir, "device": device},
+              expected_s=0.1, max_s=5),
+    ] + [Chunk(ChunkKind.ACT, {}, expected_s=0.1, max_s=5) for _ in range(n_acts)])
+
+
+def test_a_second_jobs_build_runs_while_the_first_job_has_the_simulator(tmp_path):
+    b, fake, _ = _run_broker()
+    fake.prebuild_s = 0.5
+    first = _mk("appA", "first", Priority.URGENT, 6)
+    b.handle({"op": Op.SUBMIT, "job": first.to_dict()})
+    _wait_for(lambda: ("first", "ACT") in fake.log, what="the first job's act")
+    second = _built_job("second", Priority.BATCH, str(tmp_path / "projB"))
+    b.handle({"op": Op.SUBMIT, "job": second.to_dict()})
+    assert _wait_done(b, first.id).state == JobState.DONE
+    assert _wait_done(b, second.id).state == JobState.DONE
+    b.handle({"op": Op.SHUTDOWN})
+    (t0, t1), = fake.prebuild_spans
+    assert any(s < t1 and e > t0 for (s, e) in fake.busy), \
+        "the build did not overlap any of the first job's session calls"
+    assert fake.builds == []
+
+
+def test_a_job_whose_build_is_pending_does_not_block_a_runnable_one(tmp_path):
+    b, fake, _ = _run_broker()
+    fake.prebuild_s = 1.0
+    building = _built_job("building", Priority.URGENT, str(tmp_path / "projB"))
+    b.handle({"op": Op.SUBMIT, "job": building.to_dict()})
+    ready = _mk("appR", "ready", Priority.BATCH, 2)
+    b.handle({"op": Op.SUBMIT, "job": ready.to_dict()})
+    assert _wait_done(b, ready.id).state == JobState.DONE
+    assert b.jobs[building.id].state not in (JobState.DONE, JobState.FAILED), \
+        "the lane waited for the urgent job's build instead of running other work"
+    assert _wait_done(b, building.id).state == JobState.DONE
+    b.handle({"op": Op.SHUTDOWN})
+    labels = [label for (label, k) in fake.log if k.startswith("LOAD")]
+    assert labels == ["ready", "building"], fake.log
+
+
+def test_a_seeded_load_still_builds_in_the_lane(tmp_path):
+    b, fake, _ = _run_broker()
+    app_dir = str(tmp_path / "projS")
+    job = Job(app="appS", label="seeded", priority=Priority.NORMAL, chunks=[
+        Chunk(ChunkKind.SEED, {"app_dir": app_dir, "consts": {"SEED_A": "true"}},
+              expected_s=0.1, max_s=5),
+        Chunk(ChunkKind.LOAD, {"app_dir": app_dir, "device": "venu3"},
+              expected_s=0.1, max_s=5),
+        Chunk(ChunkKind.RESTORE, {}, expected_s=0.1, max_s=5),
+    ])
+    b.handle({"op": Op.SUBMIT, "job": job.to_dict()})
+    assert _wait_done(b, job.id).state == JobState.DONE
+    b.handle({"op": Op.SHUTDOWN})
+    assert fake.builds == [("seeded", True)], fake.builds
+    assert fake.prebuilds == [] and job.id not in b._prebuilds
+
+
+def test_a_seed_waits_for_a_build_of_its_tree_in_flight(tmp_path):
+    """A seed patched in mid-build would be compiled into the other job's app.
+    The SEED job is not runnable while that build runs; other work still is."""
+    b, fake, _ = _run_broker()
+    fake.prebuild_s = 0.6
+    app_dir = str(tmp_path / "projP")
+    plain = _built_job("plain", Priority.BATCH, app_dir)
+    b.handle({"op": Op.SUBMIT, "job": plain.to_dict()})
+    _wait_for(lambda: fake.prebuilds, what="the build started")
+    seeder = Job(app="appP", label="seeder", priority=Priority.URGENT, chunks=[
+        Chunk(ChunkKind.SEED, {"app_dir": app_dir, "consts": {"SEED_A": "true"}},
+              expected_s=0.1, max_s=5),
+        Chunk(ChunkKind.LOAD, {"app_dir": app_dir, "device": "venu3"},
+              expected_s=0.1, max_s=5),
+        Chunk(ChunkKind.RESTORE, {}, expected_s=0.1, max_s=5),
+    ])
+    b.handle({"op": Op.SUBMIT, "job": seeder.to_dict()})
+    other = _mk("appO", "other", Priority.BATCH, 1)
+    b.handle({"op": Op.SUBMIT, "job": other.to_dict()})
+    for j in (plain, seeder, other):
+        assert _wait_done(b, j.id).state == JobState.DONE, b.jobs[j.id].error
+    b.handle({"op": Op.SHUTDOWN})
+    (_t0, t1), = fake.prebuild_spans
+    assert fake.seed_at and fake.seed_at[0] >= t1, \
+        "the seed landed while another job's build of the tree was running"
+    assert fake.prebuilds == [(app_dir, "venu3", False)]
+    loads = [label for (label, k) in fake.log if k.startswith("LOAD")]
+    assert loads.index("other") < loads.index("seeder"), \
+        "the waiting seed held the lane up for unrelated work"
+
+
+def test_a_seed_in_flight_holds_back_a_new_build_of_its_tree(tmp_path):
+    """A job admitted while another job's SEED chunk is running must not build
+    the tree until that seed is restored."""
+    b, fake, _ = _run_broker()
+    fake.seed_s = 0.4
+    fake.act_s_by_label["seeder"] = 0.2
+    app_dir = str(tmp_path / "projP")
+    seeder = Job(app="appP", label="seeder", priority=Priority.URGENT, chunks=[
+        Chunk(ChunkKind.SEED, {"app_dir": app_dir, "consts": {"SEED_A": "true"}},
+              expected_s=0.1, max_s=5),
+        Chunk(ChunkKind.ACT, {}, expected_s=0.1, max_s=5),
+        Chunk(ChunkKind.RESTORE, {}, expected_s=0.1, max_s=5),
+    ])
+    b.handle({"op": Op.SUBMIT, "job": seeder.to_dict()})
+    _wait_for(lambda: ("seeder", "SEED") in fake.log, what="the seed started")
+    plain = _built_job("plain", Priority.BATCH, app_dir)
+    b.handle({"op": Op.SUBMIT, "job": plain.to_dict()})
+    for j in (seeder, plain):
+        assert _wait_done(b, j.id).state == JobState.DONE, b.jobs[j.id].error
+    b.handle({"op": Op.SHUTDOWN})
+    assert fake.prebuilds == [(app_dir, "venu3", False)], \
+        f"a build ran on the seeded tree: {fake.prebuilds}"
+
+
+def test_a_failed_build_fails_the_job_like_an_in_lane_one(tmp_path):
+    b, fake, _ = _run_broker()
+    fake.prebuild_fails = "build failed: boom"
+    job = _built_job("bad", Priority.NORMAL, str(tmp_path / "projF"))
+    b.handle({"op": Op.SUBMIT, "job": job.to_dict()})
+    j = _wait_done(b, job.id)
+    b.handle({"op": Op.SHUTDOWN})
+    assert j.state == JobState.FAILED
+    assert j.error == "load: build failed: boom", j.error
+    assert fake.pushes == []
+
+
+def test_the_private_copies_are_removed_with_their_jobs(tmp_path, caplog):
+    import logging
+    caplog.set_level(logging.INFO, logger="ciqkit.sim.broker")
+    b, fake, th = _run_broker()
+    root = prebuild_mod.root()
+    done = _built_job("done", Priority.NORMAL, str(tmp_path / "projA"))
+    b.handle({"op": Op.SUBMIT, "job": done.to_dict()})
+    assert _wait_done(b, done.id).state == JobState.DONE
+    pushed = fake.pushes[0][1]
+    assert os.path.dirname(os.path.dirname(pushed)) == root
+    # Cancelled while queued behind a hold-like long job: never runs its LOAD.
+    fake.act_s_by_label["long"] = 0.5
+    long = _mk("appL", "long", Priority.URGENT, 2)
+    b.handle({"op": Op.SUBMIT, "job": long.to_dict()})
+    gone = _built_job("gone", Priority.BATCH, str(tmp_path / "projB"))
+    b.handle({"op": Op.SUBMIT, "job": gone.to_dict()})
+    _wait_for(lambda: b._prebuilds.get(gone.id) is not None
+              and b._prebuilds[gone.id].state == prebuild_mod.OK, what="its build")
+    b.handle({"op": Op.CANCEL, "job_id": gone.id})
+    _wait_done(b, long.id)
+    _wait_for(lambda: not os.listdir(root), what="every private copy removed")
+    assert not b._prebuilds
+    b.handle({"op": Op.SHUTDOWN})
+    th.join(10)
+    assert not os.listdir(root)
+    assert any(r.getMessage().startswith(f"prebuild done job={done.id} ")
+               and "ok=true" in r.getMessage() for r in caplog.records)
+
+
+def test_shutdown_does_not_wait_out_a_build(tmp_path, monkeypatch):
+    monkeypatch.setattr(broker_mod, "PREBUILD_JOIN_S", 0.2)
+    b, fake, th = _run_broker()
+    fake.prebuild_s = 3.0
+    job = _built_job("slow", Priority.NORMAL, str(tmp_path / "projS"))
+    b.handle({"op": Op.SUBMIT, "job": job.to_dict()})
+    _wait_for(lambda: fake.prebuilds, what="the build started")
+    t0 = time.time()
+    b.handle({"op": Op.SHUTDOWN})
+    th.join(10)
+    assert not th.is_alive() and time.time() - t0 < 2.5
+    assert b.jobs[job.id].state == JobState.FAILED
+
+
+def test_a_stale_brokers_copies_are_swept_and_siblings_copied(tmp_path):
+    import subprocess
+    import sys
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    (parent / f"{dead.pid}-old").mkdir()
+    (parent / f"{os.getpid()}-mine").mkdir()
+    prebuild_mod.sweep_stale(str(parent))
+    assert sorted(os.listdir(parent)) == [f"{os.getpid()}-mine"]
+    out = tmp_path / "bin"
+    out.mkdir()
+    (out / "app.prg").write_bytes(b"prg")
+    (out / "app-settings.json").write_bytes(b"{}")
+    (out / "other.prg").write_bytes(b"x")
+    d, prg = prebuild_mod.private_copy(str(out / "app.prg"), str(parent))
+    assert os.path.basename(prg) == "app.prg"
+    assert sorted(os.listdir(d)) == ["app-settings.json", "app.prg"]
+
+
+# ── build pool order ──────────────────────────────────────────────────────────
+
+def test_an_urgent_jobs_build_goes_ahead_of_queued_batch_builds_of_its_tree(tmp_path):
+    """The pool chooses by job priority, not submission order: an urgent job's
+    build must not wait behind every earlier batch build of the same app."""
+    b, fake, _ = _run_broker()
+    fake.prebuild_s = 0.4
+    app_dir = str(tmp_path / "projP")
+    first = _built_job("b1", Priority.BATCH, app_dir, device="d1")
+    b.handle({"op": Op.SUBMIT, "job": first.to_dict()})
+    _wait_for(lambda: fake.prebuilds, what="the first build started")
+    others = [_built_job(f"b{i}", Priority.BATCH, app_dir, device=f"d{i}") for i in (2, 3)]
+    urgent = _built_job("urgent", Priority.URGENT, app_dir, device="urg")
+    for j in others + [urgent]:
+        b.handle({"op": Op.SUBMIT, "job": j.to_dict()})
+    for j in [first, urgent] + others:
+        assert _wait_done(b, j.id).state == JobState.DONE
+    b.handle({"op": Op.SHUTDOWN})
+    assert [d for (_a, d, _s) in fake.prebuilds] == ["d1", "urg", "d2", "d3"], fake.prebuilds
+
+
+def test_a_busy_tree_does_not_hold_pool_workers_from_other_trees(tmp_path):
+    """Builds of one tree run one at a time; a worker must not park on that
+    tree's lock while a build of another tree waits behind it."""
+    b, fake, _ = _run_broker()
+    fake.prebuild_s = 0.5
+    a = str(tmp_path / "projA")
+    first = _built_job("a1", Priority.BATCH, a, device="a1")
+    b.handle({"op": Op.SUBMIT, "job": first.to_dict()})
+    _wait_for(lambda: fake.prebuilds, what="the first build started")
+    rest = [_built_job("a2", Priority.BATCH, a, device="a2"),
+            _built_job("a3", Priority.BATCH, a, device="a3"),
+            _built_job("other", Priority.BATCH, str(tmp_path / "projB"), device="bb")]
+    for j in rest:
+        b.handle({"op": Op.SUBMIT, "job": j.to_dict()})
+    for j in [first] + rest:
+        assert _wait_done(b, j.id).state == JobState.DONE
+    b.handle({"op": Op.SHUTDOWN})
+    starts = [d for (_a, d, _s) in fake.prebuilds]
+    assert starts[1] == "bb", starts
+
+
+def test_a_lane_build_of_an_outranking_job_holds_back_queued_builds_of_its_tree(tmp_path):
+    """An urgent job whose LOAD builds in the lane (a later LOAD, a TEST_BATCH)
+    cannot start while any build of the tree is RUNNING, so a lower-priority
+    build must not start the moment the last one ends."""
+    fake = FakeSession()
+    b = Broker(session=fake)
+    b._pool.kick = lambda: None         # the test picks by hand
+    app_dir = str(tmp_path / "projP")
+    batch = _built_job("batch", Priority.BATCH, app_dir)
+    urgent = Job(app="appP", label="urgent", priority=Priority.URGENT, chunks=[
+        Chunk(ChunkKind.TEST_BATCH, {"app_dir": app_dir, "device": "venu3"},
+              expected_s=0.1, max_s=5)])
+    b.handle({"op": Op.SUBMIT, "job": batch.to_dict()})
+    rec = b._prebuilds[batch.id]
+    b.handle({"op": Op.SUBMIT, "job": urgent.to_dict()})
+    assert b._pick_prebuild() is None, "a batch build started ahead of the urgent lane build"
+    b.handle({"op": Op.CANCEL, "job_id": urgent.id})
+    assert b._pick_prebuild() is rec
+
+
+# ── loaded-app affinity: a tie goes to the job whose app is up ──────────────
+def _affinity_broker():
+    """Two NORMAL jobs, no scheduler thread: ``old`` (created first, never
+    loaded) and ``warm`` (paused after its LOAD, its push the one up)."""
+    fake = FakeSession()
+    b = Broker(session=fake)
+    b._pool = None
+    now = time.time()
+    old = _mk("appO", "old", Priority.NORMAL, 2)
+    warm = _mk("appW", "warm", Priority.NORMAL, 2)
+    old.created, warm.created = now - 10, now - 5
+    for j in (old, warm):
+        j.state = JobState.QUEUED
+        j.mark_waiting(now)
+        b.jobs[j.id] = j
+    warm.state, warm.chunk_ix = JobState.PAUSED, 1
+    b._load_gen += 1
+    b._job_load_gen[warm.id] = b._load_gen
+    fake.current = ("appW-key", "venu3")
+    return b, fake, old, warm
+
+
+def test_affinity_picks_the_loaded_job_on_a_tie():
+    b, _fake, old, warm = _affinity_broker()
+    with b.cond:
+        assert b._runnable() is warm, "a tie went to a job that must push first"
+        # ...and running it costs no rewind
+        assert b._rewind_ix(warm) == warm.chunk_ix
+        # Something pushed since its LOAD: no affinity, FIFO again.
+        b._load_gen += 1
+        assert b._runnable() is old
+
+
+def test_affinity_lost_after_a_simulator_restart():
+    b, fake, old, _warm = _affinity_broker()
+    fake.restart(reason="load-unverified")      # session.current -> None
+    with b.cond:
+        assert b._runnable() is old
+
+
+def test_urgent_still_beats_the_loaded_job():
+    b, _fake, _old, warm = _affinity_broker()
+    urgent = _mk("appU", "urgent", Priority.URGENT, 1)
+    urgent.state = JobState.QUEUED
+    urgent.mark_waiting()
+    b.jobs[urgent.id] = urgent
+    with b.cond:
+        assert b._runnable() is urgent
+    assert warm.state == JobState.PAUSED
+
+
+def test_an_aged_job_still_wins_over_the_loaded_one():
+    b, _fake, old, warm = _affinity_broker()
+    now = time.time()
+    # One tier (AGING_S) more waiting than the loaded job: no longer a tie.
+    old.waiting_since = now - Job.AGING_S - 1
+    warm.waiting_since = now
+    with b.cond:
+        assert old.effective_priority(now) < warm.effective_priority(now)
+        assert b._runnable() is old
+
+
+def test_no_affinity_at_the_aging_floor():
+    """Every job aged to the floor ties there; it stays first come, first
+    served, so a long job holding the simulator cannot sit on it."""
+    b, _fake, old, warm = _affinity_broker()
+    now = time.time()
+    old.waiting_since = warm.waiting_since = now - 20 * Job.AGING_S
+    with b.cond:
+        assert old.effective_priority(now) == warm.effective_priority(now) \
+            == Job.AGING_FLOOR
+        assert b._runnable() is old
+
+
+def test_no_affinity_between_urgent_jobs():
+    """Urgent jobs never age, so affinity would let a younger urgent job whose
+    app is up keep an older urgent one waiting for all of its chunks."""
+    b, _fake, old, warm = _affinity_broker()
+    old.priority = warm.priority = Priority.URGENT
+    with b.cond:
+        assert b._runnable() is old
+
+
+def test_a_chunk_result_carries_its_restarts():
+    """SimSession.restart appends {reason, secs} to the restart_log the broker
+    hands each chunk; the chunk's result carries it."""
+    fake = FakeSession()
+
+    def load(app, prg, device="venu3", **k):
+        fake.restart_log.append({"reason": "load-unverified", "secs": 6.5})
+        return FakeSession.load(fake, app, prg, device, **k)
+    fake.load = load
+    b = Broker(session=fake)
+    b._pool = None
+    th = threading.Thread(target=b.scheduler, daemon=True)
+    th.start()
+    j = _mk("appR", "r", Priority.NORMAL, 1)
+    b.handle({"op": Op.SUBMIT, "job": j.to_dict()})
+    done = _wait_done(b, j.id)
+    b.handle({"op": Op.SHUTDOWN})
+    assert done.state == JobState.DONE
+    assert fake.restart_job == j.id
+    assert done.results[0]["restarts"] == [{"reason": "load-unverified", "secs": 6.5}]
+    assert "restarts" not in done.results[1]

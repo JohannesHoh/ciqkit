@@ -132,6 +132,10 @@ class Job:
     results: list = field(default_factory=list)   # per-chunk result dicts
     error: str | None = None
     warnings: list = field(default_factory=list)   # daemon notes (memory pressure)
+    # Timing the broker keeps for itself (not wire-readable): seconds spent
+    # inside chunks, and how many times the job rewound to its own LOAD.
+    run_s: float = 0.0
+    rewinds: int = 0
     # Aging clock. `waiting_since` is when the current waiting spell began, or
     # None while the job holds the simulator; `waited_total` is the seconds
     # accumulated over previous spells. Aging is measured from these rather
@@ -435,6 +439,32 @@ def step_errors(step, where: str = "step") -> list[str]:
             errs.append(f"{where}: kind 'phone' needs state "
                         f"{' or '.join(PHONE_VALUES)}, got {v!r}")
     return errs
+
+
+def prebuild_load_ix(job: Job) -> int | None:
+    """Index of the LOAD whose build runs off the simulator's lane, if any.
+
+    The rule, in one place for the broker (which starts the build) and the
+    front-ends (which budget a wait for it): the job's FIRST LOAD, when it
+    builds (``app_dir``, no ``prg``) and no SEED comes before it. A seeded LOAD
+    must build with its own patch in the tree, so it builds in the lane."""
+    for i, c in enumerate(job.chunks):
+        if c.kind == ChunkKind.SEED:
+            return None
+        if c.kind == ChunkKind.LOAD:
+            a = c.args or {}
+            return i if a.get("app_dir") and not a.get("prg") else None
+    return None
+
+
+def prebuild_budget_s(job: Job) -> float:
+    """Seconds the off-lane build of ``job`` may take: its LOAD's ``max_s``.
+
+    That time is outside every chunk's own budget (the LOAD chunk then gets its
+    whole ``max_s`` again for the push), so a client waiting for the job adds
+    it (jobs.wait_budget). 0 when the job has no off-lane build."""
+    ix = prebuild_load_ix(job)
+    return job.chunks[ix].max_s if ix is not None else 0.0
 
 
 def validate_job(job: Job) -> list[str]:

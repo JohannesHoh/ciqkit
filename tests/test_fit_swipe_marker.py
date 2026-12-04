@@ -149,7 +149,7 @@ def test_a_locked_prime_restarts_the_simulator_and_primes_again(monkeypatch):
     order = []
     monkeypatch.setattr(su, "init", lambda *a: None)
     monkeypatch.setattr(SimSession, "ensure", lambda self, p=".": order.append("ensure"))
-    monkeypatch.setattr(SimSession, "restart", lambda self: order.append("restart"))
+    monkeypatch.setattr(SimSession, "restart", lambda self, *a, **k: order.append("restart"))
     answers = iter([{"ok": False, "locked": True}, {"ok": True}])
     monkeypatch.setattr(su, "prime_fit_source", lambda p: order.append("prime") or next(answers))
     monkeypatch.setattr(SimSession, "_cold_load", lambda self, *a: order.append("push") or {"ok": True})

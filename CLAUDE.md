@@ -67,7 +67,10 @@ cli.py  ──►  sim/client.py ──sim/transport.py (JSON lines)──►  s
   already done are gone).
   Priority ages toward urgent (one whole tier per 45 s of **waiting**, never
   reaching urgent itself) so batch jobs cannot starve while a real urgent job
-  still preempts them. Every session call the scheduler makes runs on a
+  still preempts them. A tie of equal aged tiers goes to the job whose own
+  push is still up (`_app_is_up`: `_job_load_gen == _load_gen`, no restart
+  since), so it resumes without a rewind; never at `AGING_FLOOR`, where it
+  stays FIFO, and never past a lower tier. Every session call the scheduler makes runs on a
   bounded worker thread: chunks by their `max_s`, and the zombie-reaping
   `restart` and seed `restore` by `CIQSIM_ZOMBIE_GRACE_S` — one of those that
   overruns stops the broker, like a wedged chunk worker.
@@ -131,8 +134,21 @@ cli.py  ──►  sim/client.py ──sim/transport.py (JSON lines)──►  s
   that would build that tree or seed — judged on the chunk it will *really* run
   next, i.e. its LOAD when a rewind is due. And "this checkout is loaded" is
   not "my build is loaded": a job rewinds (forced LOAD) unless nothing was
-  pushed since its own LOAD (`_load_gen`). A built LOAD always rebuilds: the
-  output path is shared by every device, seed and job, so it is never cached.
+  pushed since its own LOAD (`_load_gen`). The build output path (`bin/NAME.prg`)
+  is shared by every device, seed and job, so it is never cached or re-pushed:
+  a job's first built LOAD (no SEED before it) is **prebuilt** off the lane on
+  a small pool (`sim/prebuild.py`, calling `sim/builder.py`, never the session)
+  and copied into a per-job private dir under the runtime dir, removed when
+  the job ends; its rewinds re-push that copy. Until it is built the job is
+  not runnable (`_waits_on_build`) — the lane never waits on a build. Builds
+  and seeds of one tree serialise on a per-tree lock; a prebuild never starts
+  on a tree with a live seed or one the lane is seeding/building
+  (`_lane_tree`), and a SEED is not run while a prebuild of its tree is
+  running. Seeded LOADs, TEST_BATCH and later LOADs still build in the lane.
+  The pool picks by job priority (aging included) among builds whose tree is
+  free (`_pick_prebuild`), and a build gives way to a higher-priority job whose
+  lane chunk builds or seeds that tree. The build's budget is the LOAD's
+  `max_s` (`protocol.prebuild_budget_s`), which `wait_budget` adds.
 * **Defaults and budgets have one owner.** Session-call defaults live in the
   `SimSession` signatures (`_dispatch` forwards only keys a chunk carries);
   shared ones sit in `protocol.py`. Front-ends never pick a wait timeout:
@@ -147,7 +163,11 @@ cli.py  ──►  sim/client.py ──sim/transport.py (JSON lines)──►  s
   signature-changed leg is *missing*, not satisfied — the load then needs the
   loader or an anchor, and fails otherwise. "Which app is loaded" is keyed on
   the resolved project path, not the directory basename, so two worktrees of
-  one repo are two apps.
+  one repo are two apps. A first push that shows only the unchanged pre-push
+  screen gives up after `UNCHANGED_GIVE_UP_S` (15 s) rather than 42 s and
+  restarts — it never accepts that screen. Every `SimSession.restart` names a
+  reason (`RESTART_REASONS`): one INFO line before it, and `restarts:
+  [{reason, secs}]` on the chunk's result (via `restart_log`).
 * **The wire cannot express a finished job.** A `status` dict looks exactly like
   a submission, and echoing one back to retry is the obvious thing to do — so
   `Job.from_dict` ignores every server-owned field. Accepting them let a client
@@ -219,7 +239,7 @@ the working tree is CRLF; git normalises on commit.
 · `CIQKIT_APP_DIR` · `CIQKIT_SIGNING_DIR` (ciqkit.app's signing keychain)
 · `CIQKIT_APP_SIGN=adhoc` (tests) · `CIQKIT_BASH` · `CIQKIT_OCR_LANG` · `CIQSIM_TRANSPORT`
 · `CIQSIM_SOCK` · `CIQSIM_IDLE_EXIT_S` (600) · `CIQSIM_SIM_LEASE_TIMEOUT_S` ·
-`CIQSIM_ZOMBIE_GRACE_S` (60) · `CIQSIM_JOB_RETENTION_S` (900) · `CIQSIM_SHUTDOWN_GRACE_S` (20) ·
+`CIQSIM_ZOMBIE_GRACE_S` (60) · `CIQSIM_BUILD_WORKERS` (2; `0` builds in the lane) · `CIQSIM_JOB_RETENTION_S` (900) · `CIQSIM_SHUTDOWN_GRACE_S` (20) ·
 `CIQKIT_SESSION_LABEL` · `CIQKIT_ON_HOLD` (`auto`|`wait`|`fail`, default `auto`: how CLI job commands treat a user hold) · `CIQKIT_PANEL` (`0` stops the broker starting the menu-bar/tray panel) · `CIQKIT_LOG_LEVEL` (`DEBUG` adds per-frame face-detector
 reasoning — first thing to enable when a screenshot comes out wrong) ·
 `XDG_RUNTIME_DIR`.

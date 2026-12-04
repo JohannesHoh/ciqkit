@@ -10,7 +10,9 @@ to its own LOAD and replays from there (see Broker._rewind_locked).
 Threading:
   * one scheduler thread drives the SimSession (the single-actor invariant);
   * a threaded unix-socket server accepts client ops and mutates the job table
-    under a single lock and condition variable.
+    under a single lock and condition variable;
+  * a small pool builds jobs' apps off the lane (sim/prebuild.py): builds are
+    subprocesses that never touch the session (see Broker._plan_prebuild_locked).
 
 Against the outside world: while the queue is non-empty the daemon holds the
 machine-wide `sim` lease (:mod:`ciqkit.leases`) and releases it when idle, so
@@ -23,6 +25,7 @@ The control socket is a command channel -- see SECURITY.md and
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
 import io
 import logging
@@ -34,7 +37,9 @@ import threading
 import time
 import traceback
 
+from . import builder as _builder
 from . import preflight
+from . import prebuild as pb
 from . import protocol as proto
 from . import seedjournal
 from . import transport
@@ -96,6 +101,9 @@ MAX_LINE = 1024 * 1024
 # the Toolhelp tree walk are slower there, and that has not been measured on a
 # real build yet.
 BUDGET_MARGIN_S = 10.0 if sys.platform == "win32" else 5.0
+# How long a stopping broker waits for builds running off the lane before it
+# goes anyway (see Broker._stop_prebuilds).
+PREBUILD_JOIN_S = 2.0
 # How often the scheduler re-reads the user hold while held. The CLI that writes
 # or removes the hold file sends the broker no notification, so a resume is
 # seen within this; a timed hold's own end is waited for exactly.
@@ -171,6 +179,7 @@ class Broker:
         self._sim_lease_cm = None       # held while busy
         self._last_job_id = None        # for preempt bookkeeping
         self._zombie = None             # worker thread of a timed-out chunk
+        self._zombie_why = ("chunk-timeout", "-", "")   # (reason, job, detail)
         self._seed_job_id = None        # job whose SEED patch is currently applied
         self._seed_app_dir = None       # realpath of the tree that patch is in
         # Bumped by every chunk that replaces the app running in the simulator
@@ -206,12 +215,38 @@ class Broker:
         self._peek_cache = None
         self._peek_req = None
         self._chunk_running = False
+        self._timing_job: str | None = None   # job whose chunk is in flight
+        self._timing: dict = {}         # this chunk's build_s/load_s (_timed_chunk)
         self._quit_req = None           # a QUIT the scheduler thread owes
+        # Builds off the lane (sim/prebuild.py): job id -> its prebuild, one
+        # lock per resolved project tree (every build of a tree writes the same
+        # bin/), and the tree the lane's chunk in flight builds or seeds.
+        self._prebuilds: dict[str, pb.Prebuild] = {}
+        self._tree_locks: dict[str, threading.Lock] = {}
+        self._lane_tree: str | None = None
+        self._pool = (pb.Pool(pb.WORKERS, self._pick_prebuild, self._prebuild_run)
+                      if pb.WORKERS else None)
+        self._prebuild_parent_dir: str | None = None
+        self._prebuild_parent_lock = threading.Lock()
 
     # ── job selection ─────────────────────────────────────────────────────────
     def _runnable(self):
         """Best job to run next: min effective priority among non-terminal jobs
-        that still have chunks left. Ties -> earliest created."""
+        that still have chunks left. Ties -> the job whose app is the one up
+        (`_app_is_up`), then earliest created.
+
+        The affinity only ever breaks a tie of whole aging tiers, so it moves
+        nothing past a more urgent job, and a job it keeps waiting keeps aging
+        and wins outright one tier (AGING_S) later. Not at AGING_FLOOR: every
+        job aged that far ties there, and among those it stays first come,
+        first served, so a long job holding the simulator cannot sit on the
+        floor ahead of jobs that have waited longer. Nor at URGENT: urgent
+        jobs never age, so there is no tier after which a waiting older urgent
+        job would win outright -- it would sit out the whole younger one.
+        Without it a paused job
+        whose app was still loaded lost an equal-tier tie to an older job,
+        which pushed its own app -- and the paused one then rewound to its
+        LOAD and replayed every gesture (20 rewinds in a week's log)."""
         now = time.time()
         best = None
         best_key = None
@@ -222,10 +257,24 @@ class Broker:
                 continue
             if self._blocked_by_seed(j):
                 continue
-            key = (j.effective_priority(now), j.created)
+            if self._waits_on_build(j):
+                # Not a lane wait: the job is simply not runnable yet, so
+                # everything else proceeds while its build finishes.
+                continue
+            eff = j.effective_priority(now)
+            warm = (proto.Priority.URGENT < eff != Job.AGING_FLOOR
+                    and self._app_is_up(j))
+            key = (eff, not warm, j.created)
             if best is None or key < best_key:
                 best, best_key = j, key
         return best
+
+    def _app_is_up(self, j: Job) -> bool:
+        """Is ``j``'s own push the app on the simulator now -- nothing pushed
+        since its LOAD (`_load_gen`), and the session not restarted since? Then
+        running it next costs no rewind. Caller holds the lock."""
+        return (self._job_load_gen.get(j.id) == self._load_gen
+                and self.session.current is not None)
 
     def _blocked_by_seed(self, j: Job) -> bool:
         """Must ``j`` wait because ANOTHER job's seed is patched into the tree?
@@ -242,6 +291,31 @@ class Broker:
         """
         if self._seed_job_id is not None and self._seed_job_id == j.id:
             return False
+        if not self._seed_live():
+            return False
+        # The chunk it will really run: a job about to SHOT whose app was
+        # pushed over rewinds to its LOAD and builds. Gating only on the
+        # literal next chunk let a bumped job rebuild the seeded tree.
+        ix = self._rewind_ix(j)
+        nxt = j.chunks[ix]
+        if nxt.kind == ChunkKind.SEED:
+            return True
+        if nxt.kind in (ChunkKind.LOAD, ChunkKind.TEST_BATCH):
+            a = nxt.args or {}
+            if not a.get("prg") and a.get("app_dir"):
+                rec = self._prebuild_for(j, ix)
+                if rec is not None and rec.state in pb.DONE:
+                    # It pushes its own private copy, built before the seed
+                    # went in (a prebuild never runs on a seeded tree); it
+                    # builds nothing now.
+                    return False
+                return (self._seed_app_dir is None
+                        or _realdir(a["app_dir"]) == self._seed_app_dir)
+        return False
+
+    def _seed_live(self) -> bool:
+        """Is a seed patch (owned or not) in some tree right now? Caller
+        holds the lock. The tree is ``_seed_app_dir``; None means unknown."""
         # A terminal owner releases the gate only once its patch is really out
         # of the tree. A CANCEL (or a timed-out chunk) merely raises
         # _restore_pending and the scheduler restores later; a restore that
@@ -259,21 +333,240 @@ class Broker:
             owner = self.jobs.get(self._seed_job_id)
             if owner is None or owner.state in TERMINAL:
                 return False
-        # The chunk it will really run: a job about to SHOT whose app was
-        # pushed over rewinds to its LOAD and builds. Gating only on the
-        # literal next chunk let a bumped job rebuild the seeded tree.
-        nxt = j.chunks[self._rewind_ix(j)]
-        if nxt.kind == ChunkKind.SEED:
-            return True
-        if nxt.kind in (ChunkKind.LOAD, ChunkKind.TEST_BATCH):
-            a = nxt.args or {}
-            if not a.get("prg") and a.get("app_dir"):
-                return (self._seed_app_dir is None
-                        or _realdir(a["app_dir"]) == self._seed_app_dir)
-        return False
+        return True
 
     def _non_terminal(self):
         return [j for j in self.jobs.values() if j.state not in TERMINAL]
+
+    # ── builds off the lane (sim/prebuild.py) ─────────────────────────────────
+    # A build is a subprocess -- no window, no input, no capture -- so it needs
+    # no SimSession and may run on a pool thread without breaking the
+    # one-actor invariant: it calls sim/builder.py directly, never the session.
+    # The lane only ever waits on it at a chunk boundary, by not selecting the
+    # job (_waits_on_build), so other jobs run on the simulator meanwhile.
+    #
+    # What is prebuilt: a job's FIRST LOAD that builds (app_dir, no prg), when
+    # no SEED comes before it in the job. A seeded LOAD must build the tree
+    # with this job's own patch in it, i.e. after its SEED chunk ran in the
+    # lane, so it still builds there; so do TEST_BATCH and later LOADs.
+    def _plan_prebuild_locked(self, job: Job) -> None:
+        if self._pool is None:
+            return
+        ix = proto.prebuild_load_ix(job)
+        if ix is None:
+            return
+        a = job.chunks[ix].args or {}
+        self._prebuilds[job.id] = pb.Prebuild(
+            job_id=job.id, load_ix=ix, app_dir=a["app_dir"],
+            tree=_realdir(a["app_dir"]), device=a.get("device", job.device),
+            # The LOAD's own budget, less the margin an in-lane build gets too
+            # (BUDGET_MARGIN_S); the push then has all of max_s. The same
+            # number front-ends add to their wait (protocol.prebuild_budget_s).
+            timeout_s=max(1.0, proto.prebuild_budget_s(job) - BUDGET_MARGIN_S))
+
+    def _prebuild_for(self, j: Job, ix: int):
+        """``j``'s prebuild if it is for chunk ``ix``, else None."""
+        rec = self._prebuilds.get(j.id)
+        return rec if rec is not None and rec.load_ix == ix else None
+
+    def _chunk_tree(self, j: Job, ix: int) -> str | None:
+        """The tree chunk ``ix`` of ``j`` builds or seeds IN THE LANE, if any."""
+        c = j.chunks[ix]
+        a = c.args or {}
+        if c.kind == ChunkKind.SEED:
+            return _realdir(a.get("app_dir"))
+        if c.kind in (ChunkKind.LOAD, ChunkKind.TEST_BATCH):
+            if a.get("prg") or not a.get("app_dir"):
+                return None
+            if c.kind == ChunkKind.LOAD and self._prebuild_for(j, ix) is not None:
+                return None
+            return _realdir(a["app_dir"])
+        return None
+
+    def _waits_on_build(self, j: Job) -> bool:
+        """Is ``j``'s next chunk waiting on a build off the lane? Its own
+        prebuild not finished yet; or it builds or seeds a tree a prebuild is
+        building right now (the tree lock would hold the lane up for the
+        whole build -- and a SEED must never patch a tree mid-build)."""
+        ix = self._rewind_ix(j)
+        rec = self._prebuild_for(j, ix)
+        if rec is not None and rec.state not in pb.DONE:
+            return True
+        tree = self._chunk_tree(j, ix)
+        return tree is not None and any(
+            r.state == pb.RUNNING and r.tree == tree for r in self._prebuilds.values())
+
+    def _tree_busy_locked(self, tree: str | None) -> bool:
+        """May not be prebuilt now: the lane's chunk in flight builds or seeds
+        it, or a seed is live in it (or in a tree nobody knows)."""
+        if tree is not None and tree == self._lane_tree:
+            return True
+        return self._seed_live() and (self._seed_app_dir is None
+                                      or self._seed_app_dir == tree)
+
+    def _tree_lock(self, tree: str | None) -> threading.Lock:
+        # One per tree for the broker's life: a handful of projects at most.
+        with self.lock:
+            return self._tree_locks.setdefault(tree or "", threading.Lock())
+
+    @contextlib.contextmanager
+    def _tree_locked(self, app_dir: str, timeout_s: float):
+        """Hold ``app_dir``'s tree lock for an in-lane build or seed. Free by
+        construction (_waits_on_build); bounded anyway, in case a timed-out
+        worker still holds it."""
+        lock = self._tree_lock(_realdir(app_dir))
+        if not lock.acquire(timeout=timeout_s):
+            raise SimError(f"another build of {app_dir} did not finish within "
+                           f"{timeout_s:.0f}s")
+        try:
+            yield
+        finally:
+            lock.release()
+
+    def _start_prebuilds_locked(self) -> None:
+        """Wake the pool if a build waits. Caller holds the lock; called on
+        SUBMIT and every scheduler round, so one held back by a seed starts
+        once the restore has run. Which build, and whether now, is
+        _pick_prebuild's call."""
+        if self._pool is None or self._stop:
+            return
+        if any(r.state == pb.WANT and not r.discarded for r in self._prebuilds.values()):
+            self._pool.kick()
+
+    def _pick_prebuild(self):
+        """The build a free pool worker runs next, already marked RUNNING; or None.
+
+        By the job's own priority (aging included) then age -- the order the
+        lane would have chosen it in -- among builds whose tree may be built
+        now. Nothing is handed to a worker that cannot take its tree: a hot
+        tree must not occupy the whole pool while builds of other trees wait.
+        A build also gives way, on its tree, to a job whose lane chunk builds
+        or seeds that same tree and outranks it: that chunk cannot start while
+        any build of the tree is RUNNING (_waits_on_build), so a new batch
+        build starting as the last one ends would hold an urgent job out
+        build after build."""
+        with self.cond:
+            if self._stop:
+                return None
+            now = time.time()
+            mono = time.monotonic()
+            best = best_key = None
+            for rec in self._prebuilds.values():
+                if rec.state != pb.WANT or rec.discarded or rec.retry_after > mono:
+                    continue
+                j = self.jobs.get(rec.job_id)
+                if j is None or j.state in TERMINAL or self._tree_busy_locked(rec.tree):
+                    continue
+                if any(r.state == pb.RUNNING and r.tree == rec.tree
+                       for r in self._prebuilds.values()):
+                    continue
+                key = (j.effective_priority(now), j.created)
+                if best_key is not None and key >= best_key:
+                    continue
+                if self._lane_outranks_locked(rec.tree, j, key, now):
+                    continue
+                best, best_key = rec, key
+            if best is not None:
+                best.state = pb.RUNNING
+            return best
+
+    def _lane_outranks_locked(self, tree: str, owner: Job, key, now: float) -> bool:
+        """Does another job's lane chunk build or seed ``tree`` and outrank ``key``?"""
+        for j2 in self.jobs.values():
+            if j2 is owner or j2.state in TERMINAL or j2.chunk_ix >= len(j2.chunks):
+                continue
+            if (j2.effective_priority(now), j2.created) >= key:
+                continue
+            if self._chunk_tree(j2, self._rewind_ix(j2)) == tree:
+                return True
+        return False
+
+    def _prebuild_parent(self) -> str:
+        with self._prebuild_parent_lock:
+            if self._prebuild_parent_dir is None:
+                d = pb.root()
+                pb.sweep_stale(d)       # what a crashed broker left behind
+                self._prebuild_parent_dir = d
+            return self._prebuild_parent_dir
+
+    def _prebuild_run(self, rec: pb.Prebuild) -> None:
+        """One prebuild, on a pool thread. Never touches the session."""
+        lock = self._tree_lock(rec.tree)
+        # Same tree, same bin/: builds of one tree run one at a time, and the
+        # copy out of bin/ happens before the next may start. _pick_prebuild
+        # chose this one only because nothing builds the tree, so the lock is
+        # free unless a timed-out in-lane worker still holds it: then hand the
+        # build back (and look at it again in a second) rather than park a pool
+        # thread on a lock.
+        if not lock.acquire(blocking=False):
+            with self.cond:
+                if self._stop or rec.discarded:
+                    self._drop_prebuild_locked(rec)
+                else:
+                    rec.state = pb.WANT
+                    rec.retry_after = time.monotonic() + 1.0
+            return
+        t0 = time.monotonic()
+        d = prg = err = None
+        try:
+            # Checked under the tree lock AND the broker lock: the scheduler
+            # marks the lane's SEED / in-lane build (_lane_tree) under the
+            # broker lock before it starts, and only runs it when no prebuild
+            # of that tree is RUNNING. So a seed can never land mid-build.
+            with self.cond:
+                if self._stop or rec.discarded:
+                    self._drop_prebuild_locked(rec)
+                    return
+                if self._tree_busy_locked(rec.tree):
+                    rec.state = pb.WANT     # picked again once the tree is free
+                    self.cond.notify_all()
+                    return
+            try:
+                built = _builder.build(rec.app_dir, rec.device, rec.timeout_s,
+                                       None, False)
+                d, prg = pb.private_copy(built, self._prebuild_parent())
+            except BaseException as e:  # noqa: BLE001 -- becomes the job's error
+                err = e
+        finally:
+            lock.release()
+        secs = time.monotonic() - t0
+        with self.cond:
+            if rec.state == pb.RUNNING:
+                rec.dir, rec.secs = d, secs
+                if err is None:
+                    rec.prg, rec.state = prg, pb.OK
+                else:
+                    rec.error, rec.state = err, pb.FAILED
+                if rec.discarded:
+                    self._drop_prebuild_locked(rec)
+                self.cond.notify_all()
+                if self._pool is not None:
+                    self._pool.kick()   # the tree is free: the next build may start
+        if rec.state in pb.DONE:
+            log.info("prebuild done job=%s secs=%.1f ok=%s%s", rec.job_id, secs,
+                     str(err is None).lower(), f" error={err}" if err else "")
+
+    def _drop_prebuild_locked(self, rec: pb.Prebuild) -> None:
+        rec.discarded = True
+        pb.remove(rec.dir)
+        if self._prebuilds.get(rec.job_id) is rec:
+            del self._prebuilds[rec.job_id]
+
+    def _sweep_prebuilds_locked(self) -> None:
+        """Remove the private copies of jobs that are finished or gone.
+
+        At a chunk boundary, after _reap_zombie: no chunk is pushing one of
+        them now. One still building is only marked; its pool thread removes
+        the copy when the build returns. (A copy is a .prg and a sibling or
+        two, so removing it under the lock is cheap.)"""
+        for rec in list(self._prebuilds.values()):
+            j = self.jobs.get(rec.job_id)
+            if j is not None and j.state not in TERMINAL:
+                continue
+            if rec.state == pb.RUNNING:
+                rec.discarded = True
+            else:
+                self._drop_prebuild_locked(rec)
 
     # ── scheduler loop ────────────────────────────────────────────────────────
     def scheduler(self):
@@ -380,6 +673,8 @@ class Broker:
                         j.thaw_aging()
                 self._reap_old_jobs_locked()
                 self._fail_seed_gated_locked()
+                self._sweep_prebuilds_locked()
+                self._start_prebuilds_locked()
                 job = self._runnable()
                 if job is None:
                     # idle: maybe release the sim lease + consider idle-exit
@@ -462,12 +757,19 @@ class Broker:
                 self._rewind_locked(job)
                 chunk = job.chunks[job.chunk_ix]
                 self._chunk_running = True
+                # Marked under the same lock _prebuild_run checks it under,
+                # and only now that no prebuild of the tree is RUNNING
+                # (_waits_on_build): from here until this chunk is settled --
+                # a SEED's owner recorded, or its restore scheduled -- no
+                # prebuild of this tree may start.
+                self._lane_tree = self._chunk_tree(job, job.chunk_ix)
             # Execute the chunk OUTSIDE the lock (may take seconds).
             try:
-                self._run_chunk(job, chunk)
+                self._timed_chunk(job, chunk)
             finally:
                 with self.cond:
                     self._chunk_running = False
+                    self._lane_tree = None
 
     # ── the user hold ─────────────────────────────────────────────────────────
     def _current_hold(self):
@@ -501,6 +803,9 @@ class Broker:
         with self.cond:
             self._reap_old_jobs_locked()
             self._fail_seed_gated_locked()
+            # Builds go on under a hold: they never touch the simulator.
+            self._sweep_prebuilds_locked()
+            self._start_prebuilds_locked()
             # Every round, not only the first: a job submitted during the hold
             # starts its clock at SUBMIT and must not age behind the hold either.
             for j in self._non_terminal():
@@ -805,6 +1110,8 @@ class Broker:
                 # The loop reaps it before anything else touches the session
                 # (and waits instead of restarting the simulator under a hold).
                 self._zombie = t
+                self._zombie_why = ("peek-timeout", "-",
+                                    f"screen grab exceeded {PEEK_MAX_S:.0f}s")
                 req.result = proto.error_reply(
                     proto.E_INTERNAL, f"the screen grab did not finish within {PEEK_MAX_S:.0f}s")
             elif "e" in box:
@@ -915,6 +1222,48 @@ class Broker:
                 "device_name": _device_name(entry["raw"]),
                 "running_job": running, "hold": h.to_dict() if h is not None else None}
 
+    def _timed_chunk(self, job: Job, chunk: Chunk):
+        """_run_chunk plus one grep-friendly INFO line of timing per chunk.
+
+        Never raises on its own account: timing is a diagnostic. `_timing`
+        is replaced per chunk, so a zombie worker that outlives its chunk
+        writes into a dict nobody reads any more."""
+        ix = job.chunk_ix
+        tm = self._timing = {}
+        self._timing_job = job.id
+        # The session's restarts during this chunk (SimSession.restart): a
+        # fresh list per chunk, so the chunk's result carries its own.
+        restarts: list = []
+        try:
+            self.session.restart_job = job.id
+            self.session.restart_log = restarts
+        except Exception:
+            pass    # S110: a session without the bookkeeping just reports none
+        t0 = time.monotonic()
+        try:
+            self._run_chunk(job, chunk)
+        finally:
+            secs = time.monotonic() - t0
+            try:
+                with self.cond:
+                    ok = job.chunk_ix > ix and job.state != JobState.FAILED
+                    job.run_s += secs
+                    extra = {k: round(v, 1) for k, v in tm.items()}
+                    if ok and job.results:
+                        job.results[-1]["secs"] = round(secs, 1)
+                        job.results[-1].update(extra)
+                        if restarts:
+                            job.results[-1]["restarts"] = list(restarts)
+                log.info("chunk done job=%s ix=%d kind=%s ok=%s secs=%.1f%s",
+                         job.id, ix, chunk.kind, str(ok).lower(), secs,
+                         "".join(f" {k}={v:.1f}" for k, v in tm.items()))
+                with self.cond:
+                    self._timing_job = None
+                    if job.state in TERMINAL:
+                        self._log_job_done(job)
+            except Exception:
+                log.debug("chunk timing failed", exc_info=True)
+
     def _run_chunk(self, job: Job, chunk: Chunk):
         box, t = self._in_worker(lambda: self._dispatch(job, chunk), chunk.max_s)
         # One reading of the worker's liveness for every decision below. Read
@@ -968,6 +1317,9 @@ class Broker:
                 # scheduler loop, which restarts the sim to unblock it and waits
                 # for it to die before running anything else.
                 self._zombie = t
+                self._zombie_why = ("chunk-timeout", job.id,
+                                    f"chunk {job.chunk_ix} ({chunk.kind}) exceeded "
+                                    f"max_s={chunk.max_s:.0f}")
                 # Its restore, if it owns a seed, is only scheduled (_finish):
                 # the loop reaps this worker before it drains the flag.
                 if held is not None and job.state not in TERMINAL:
@@ -1057,6 +1409,7 @@ class Broker:
         # The chunk's max_s is one budget for everything this chunk calls; see
         # BUDGET_MARGIN_S for why no call may be handed all of it.
         t0 = time.monotonic()
+        tm = self._timing       # this chunk's own dict; see _timed_chunk
 
         def left() -> float:
             return max(1.0, chunk.max_s - (time.monotonic() - t0) - BUDGET_MARGIN_S)
@@ -1064,34 +1417,65 @@ class Broker:
         if k == ChunkKind.ENSURE:
             return s.ensure(a.get("project", "."))
         if k == ChunkKind.SEED:
-            return s.seed(a["app_dir"], a.get("consts"), a.get("patches"),
-                          **_given(a, "force"))
+            # The tree lock too: no build of this tree may be between writing
+            # bin/ and copying out of it while the source is patched.
+            with self._tree_locked(a["app_dir"], left()):
+                return s.seed(a["app_dir"], a.get("consts"), a.get("patches"),
+                              **_given(a, "force"))
         if k == ChunkKind.RESTORE:
             return s.restore()
         if k == ChunkKind.LOAD:
             prg = a.get("prg")
+            project = a.get("project")
             built = False
-            if not prg and a.get("app_dir"):
+            with self.cond:
+                rec = self._prebuild_for(job, job.chunk_ix)
+            if rec is not None and not prg and a.get("app_dir"):
+                # Built off the lane (_prebuild_run) and copied into this job's
+                # private dir. A rewind pushes the same copy: it is this job's
+                # own build of the code as it was when the job was admitted,
+                # and nobody else writes there -- unlike bin/NAME.prg.
+                if rec.state == pb.FAILED:
+                    raise rec.error     # as an in-lane build failure would
+                if rec.state != pb.OK:  # _waits_on_build keeps this from running
+                    raise SimError("internal: LOAD ran before its build finished")
+                prg = rec.prg
+                built = True
+                tm["prebuild_s"] = rec.secs
+                # The copy does not live in the project, so name it: the
+                # loaded-app key and the simulator's project root otherwise
+                # derive from the .prg's directory.
+                project = project or a["app_dir"]
+            elif not prg and a.get("app_dir"):
                 # Built afresh every time this chunk runs, a rewind included.
                 # The output path (bin/NAME.prg) is the same for every device,
                 # seed and job, so a path remembered from an earlier run names
                 # whatever was built there LAST -- possibly another job's
                 # device, or its seeded tree -- and pushing it reports that
                 # build as this job's verified screen.
-                prg = s.build(a["app_dir"], a.get("device", job.device),
-                              timeout_s=left())
+                with self._tree_locked(a["app_dir"], left()):
+                    prg = s.build(a["app_dir"], a.get("device", job.device),
+                                  timeout_s=left())
                 built = True
+                tm["build_s"] = time.monotonic() - t0
             # A freshly-built prg must be pushed even if the same app is "warm":
-            # build.sh writes the SAME output path each time, so warm-skip (keyed
-            # on app+device) would otherwise show the previous screen's build.
-            return s.load(job.app, prg, a.get("device", job.device),
-                          project=a.get("project"),
-                          anchor=a.get("anchor"),
-                          # A fresh build is always pushed (see above); else
-                          # the chunk's own force, else the session default.
-                          **({"force": True} if built else _given(a, "force")),
-                          **({"storage_start": a["storage"]} if "storage" in a else {}),
-                          **_given(a, "fit"))
+            # warm-skip is keyed on the checkout + device, not the build, so it
+            # would otherwise show whatever build of this checkout was pushed
+            # last (another job's, or another device's). A prebuilt copy is a
+            # fresh build of this job's just the same.
+            t1 = time.monotonic()
+            try:
+                return s.load(job.app, prg, a.get("device", job.device),
+                              project=project,
+                              anchor=a.get("anchor"),
+                              # A fresh build is always pushed (see above); else
+                              # the chunk's own force, else the session default.
+                              **({"force": True} if built else _given(a, "force")),
+                              **({"storage_start": a["storage"]} if "storage" in a
+                                 else {}),
+                              **_given(a, "fit"))
+            finally:
+                tm["load_s"] = time.monotonic() - t1
         if k == ChunkKind.ACT:
             return s.act(**_given(a, "kind", "x", "y", "direction", "key", "confirm",
                                   "anchor", "retries", "hold", "path"),
@@ -1117,10 +1501,13 @@ class Broker:
         if k == ChunkKind.TEST_BATCH:
             prg = a.get("prg")
             if not prg and a.get("app_dir"):
-                # Same place LOAD builds: inside the session, on the scheduler
-                # thread. tests=True selects the `monkeyc -t` variant.
-                prg = s.build(a["app_dir"], a.get("device", job.device),
-                              timeout_s=left(), tests=True)
+                # In the lane, like a seeded LOAD (not prebuilt: the run that
+                # follows needs the simulator anyway). tests=True selects the
+                # `monkeyc -t` variant; bin/NAME-test.prg, but still this
+                # tree's bin/, hence the tree lock.
+                with self._tree_locked(a["app_dir"], left()):
+                    prg = s.build(a["app_dir"], a.get("device", job.device),
+                                  timeout_s=left(), tests=True)
             # What the build left over, not max_s afresh: handing both calls
             # the whole budget let build + tests run up to twice max_s, so any
             # run needing more than max_s in total hit the zombie path and a
@@ -1200,10 +1587,17 @@ class Broker:
         job.chunks[ix] = dataclasses.replace(
             load, args={**(load.args or {}), "force": True})
         job.chunk_ix = ix
+        job.rewinds += 1
         # One result per finished chunk; the rewound ones will report again.
         del job.results[ix:]
 
     # ── terminal transitions ──────────────────────────────────────────────────
+    def _log_job_done(self, job: Job) -> None:
+        total = (job.finished or time.time()) - job.created
+        log.info("job done job=%s state=%s total_s=%.1f run_s=%.1f wait_s=%.1f "
+                 "rewinds=%d chunks=%d", job.id, job.state, total, job.run_s,
+                 max(0.0, total - job.run_s), job.rewinds, len(job.chunks))
+
     def _fail(self, job: Job, reason: str):
         job.error = reason
         self._finish(job, JobState.FAILED)
@@ -1216,6 +1610,10 @@ class Broker:
         if job.state not in TERMINAL:
             job.state = state
             job.finished = time.time()
+            # A job whose chunk is in flight is logged when that chunk's time
+            # is in (_timed_chunk), so run_s covers its last chunk too.
+            if self._timing_job != job.id:
+                self._log_job_done(job)
         # Safety net: never leave a SEED_* patch behind. Only the job that
         # applied the patch may undo it — restoring here unconditionally would
         # rip an active seed out from under a *different* job that is merely
@@ -1421,7 +1819,10 @@ class Broker:
         # used to block this thread for good -- a broker that accepts jobs and
         # never runs them. A restart still running after the grace is a second
         # wedged thread in the session, so it ends the broker like the first.
-        rbox, rt = self._in_worker(self.session.restart, ZOMBIE_GRACE_S)
+        reason, jid, detail = self._zombie_why
+        rbox, rt = self._in_worker(
+            lambda: self.session.restart(reason, detail=detail, job=jid),
+            ZOMBIE_GRACE_S)
         if rt.is_alive():
             log.error("restarting the simulator to free a timed-out worker is "
                       "itself still running after %.0fs; stopping the broker",
@@ -1588,6 +1989,19 @@ class Broker:
                 self._clear_seed_locked()
             self._go_idle_locked()
             self.cond.notify_all()      # waiters re-judge now, not at their next poll
+        self._stop_prebuilds()
+
+    def _stop_prebuilds(self) -> None:
+        """Drop every private copy; wait a bounded time for the pool.
+
+        A build still running after PREBUILD_JOIN_S is left to its own timeout
+        (run_killing_tree kills its process tree); its thread is a daemon, and
+        it removes its copy itself when it returns (discarded)."""
+        if self._pool is not None:
+            self._pool.stop(PREBUILD_JOIN_S)
+        with self.cond:
+            for rec in list(self._prebuilds.values()):
+                self._drop_prebuild_locked(rec)
 
     # ── op handlers (called from server threads) ───────────────────────────────
     def handle(self, req: dict, client_pid: int | None = None) -> dict:
@@ -1663,6 +2077,9 @@ class Broker:
                     job.freeze_aging()      # queued behind a pause: no aging
                 self.jobs[job.id] = job
                 self._last_activity = time.time()
+                # Its build starts now, beside whatever the simulator runs.
+                self._plan_prebuild_locked(job)
+                self._start_prebuilds_locked()
                 self.cond.notify_all()
             return {"ok": True, "job_id": job.id}
         if op == Op.WAIT:
@@ -1835,7 +2252,8 @@ class Broker:
         d = self._job_brief(j, held=held)
         d.update({"results": j.results, "error": j.error, "warnings": j.warnings,
                   "started": j.started, "finished": j.finished,
-                  "error_code": j.error_code})
+                  "error_code": j.error_code,
+                  "run_s": round(j.run_s, 1), "rewinds": j.rewinds})
         return d
 
 

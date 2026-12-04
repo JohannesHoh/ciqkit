@@ -214,8 +214,14 @@ def _restart_simulator():
     this used to run, kills every user's simulator when run elevated.
     """
     _hold.check()       # before the kill, not only before the relaunch
+    import time
+    t0 = time.monotonic()
     _quit_simulator("restarting")
-    return _su().ensure_simulator()
+    hwnd = _su().ensure_simulator()
+    # Grep-friendly (scripts/chunk_times.py reads it); a failed restart raises
+    # past this and is reported by the caller instead.
+    _su().log.info("simulator restart done secs=%.1f", time.monotonic() - t0)
+    return hwnd
 
 
 def simulator_pids() -> list | None:
