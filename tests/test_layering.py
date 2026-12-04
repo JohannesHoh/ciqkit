@@ -83,6 +83,7 @@ PRINT_OK_CLI = {
     "qa/layout.py", "qa/shot_score.py", "qa/icons.py",  # `ciqkit layout|shot-score|icon` mains
     "sim/simport.py",  # `ciqkit sim` port helper CLI
     "panel.py",  # `ciqkit panel` main (stderr only)
+    "lanes.py",  # `python3 -m ciqkit.lanes` main (the script reads the path)
 }
 # Library modules that print today; allowlisted, not refactored.
 PRINT_ALLOW: dict[str, str] = {

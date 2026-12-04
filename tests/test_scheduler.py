@@ -2366,3 +2366,100 @@ def test_an_unusable_path_fails_its_job_never_the_scheduler(tmp_path, monkeypatc
     assert _wait_done(b, after.id).state == JobState.DONE
     assert th.is_alive(), "a bad path stopped the scheduler"
     b.handle({"op": Op.SHUTDOWN})
+
+
+# ── STATUS lanes and totals ───────────────────────────────────────────────────
+
+def test_status_reads_the_headless_registry_outside_the_broker_lock(monkeypatch):
+    from ciqkit.sim import broker as broker_mod
+    b, _fake, _ = _run_broker()
+    got = []
+
+    def free_for_others():
+        # Another thread (the scheduler's stand-in) must be able to take the
+        # lock while the registry is being read.
+        box = []
+
+        def take():
+            box.append(b.lock.acquire(timeout=1))
+            if box[0]:
+                b.lock.release()     # an RLock is released by its owner thread
+        t = threading.Thread(target=take)
+        t.start()
+        t.join()
+        got.append(box[0])
+        return []
+    monkeypatch.setattr(broker_mod.lanes_mod, "list_live", lambda now=None: free_for_others())
+    monkeypatch.setattr(broker_mod.lanes_mod, "list_recent", lambda now=None: free_for_others())
+    b.handle({"op": Op.STATUS})
+    b.handle({"op": Op.SHUTDOWN})
+    assert got == [True, True]
+
+
+def test_status_lists_the_simulator_and_build_lanes_and_totals(tmp_path):
+    b, fake, _ = _run_broker()
+    fake.prebuild_s = 0.8
+    first = _mk("appA", "first", Priority.URGENT, 12)
+    b.handle({"op": Op.SUBMIT, "job": first.to_dict()})
+    _wait_for(lambda: ("first", "ACT") in fake.log, what="the first job's act")
+    second = _built_job("second", Priority.BATCH, str(tmp_path / "projB"))
+    b.handle({"op": Op.SUBMIT, "job": second.to_dict()})
+    seen = {}
+
+    def both():
+        st = b.handle({"op": Op.STATUS})
+        by = {}
+        for ln in st["lanes"]:
+            if ln["state"] == "running":
+                by.setdefault(ln["kind"], ln)
+        if "simulator" in by and "build" in by:
+            seen.update(by)
+            return True
+        return False
+    _wait_for(both, what="a build in flight beside a running chunk")
+    sim, bld = seen["simulator"], seen["build"]
+    assert sim["job_id"] == first.id and sim["where"] == "local"
+    assert sim["progress"]["total"] == 13 and sim["progress"]["done"] >= 1
+    assert bld["job_id"] == second.id and bld["project"] == "projB"
+    assert bld["device"] == "venu3" and bld["running_s"] >= 0 and bld["started"]
+    st = b.handle({"op": Op.STATUS})
+    assert [ln["kind"] for ln in st["lanes"]].count("build") == prebuild_mod.WORKERS + 1
+    assert {ln["id"]: ln["progress"]["total"] for ln in st["jobs"]}[second.id] == 2
+    assert _wait_done(b, first.id).state == JobState.DONE
+    assert _wait_done(b, second.id).state == JobState.DONE
+    b.handle({"op": Op.SHUTDOWN})
+    t = b.handle({"op": Op.STATUS})["totals"]
+    assert t["jobs_done"] == 2 and t["jobs_failed"] == 0
+    assert t["chunks_done"] == 15 and t["sim_busy_s"] > 0
+    assert t["build_s_off_lane"] >= 0.7
+    assert 0 < t["overlap_s"] <= t["build_s_off_lane"] + 0.1
+    idle = [ln for ln in b.handle({"op": Op.STATUS})["lanes"] if ln["kind"] == "simulator"]
+    assert idle[0]["state"] == "idle" and idle[0]["job_id"] is None
+
+
+def test_overlap_counts_only_build_seconds_beside_a_busy_simulator():
+    b, _fake, _ = _run_broker()
+    b.handle({"op": Op.SHUTDOWN})
+    with b.cond:
+        b._lane_tick = time.time() - 10
+        b._builds_active = 2
+        b._lane_job = None
+        b._tick_lanes_locked()          # 10 s, simulator idle: no overlap
+        assert b._tot["overlap_s"] == 0 and b._tot["sim_busy_s"] == 0
+        b._lane_tick = time.time() - 4
+        b._lane_job = "j"
+        b._tick_lanes_locked()          # 4 s busy, two builds: 8 build-seconds
+        assert 3.9 < b._tot["sim_busy_s"] < 4.5
+        assert 7.9 < b._tot["overlap_s"] < 9.0
+        # A build still running is already in build_s_off_lane: never below overlap.
+        assert b._tot["build_s_off_lane"] >= b._tot["overlap_s"] > 0
+        b._lane_job = None
+
+
+def test_status_counts_cancelled_and_failed_jobs():
+    b, _fake, _ = _run_broker()
+    j = _mk("appA", "x", Priority.BATCH, 30)
+    b.handle({"op": Op.SUBMIT, "job": j.to_dict()})
+    b.handle({"op": Op.CANCEL, "job_id": j.id})
+    b.handle({"op": Op.SHUTDOWN})
+    assert b.handle({"op": Op.STATUS})["totals"]["jobs_cancelled"] == 1

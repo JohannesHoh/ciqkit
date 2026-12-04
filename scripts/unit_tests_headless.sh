@@ -31,8 +31,27 @@ else
   cmd=("${run[@]}")
 fi
 
-log="$(mktemp)"; trap 'rm -f "$log"' EXIT
+# Tell the broker's STATUS this run exists (src/ciqkit/lanes.py). Best-effort:
+# no python or no ciqkit just means the run is not listed. client_pid is our
+# parent -- the agent session's shell, which the panel maps to a session.
+lane=""; pidarg=(--pid $$)
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) pidarg=() ;; esac  # $$ is no Windows pid
+for py in python3 python; do
+  command -v "$py" >/dev/null 2>&1 || continue
+  lane="$("$py" -m ciqkit.lanes register headless --where "${host:-local}" \
+          --label "unit tests" --project "$proj" --device "${args[0]:-}" \
+          ${pidarg[@]+"${pidarg[@]}"} --client-pid "$PPID" 2>/dev/null)" || lane=""
+  break
+done
+lane="${lane%$'\r'}"   # a Windows python prints CRLF; $(...) strips only the LF
+lane_done() {  # $1 = ok|fail
+  [ -n "$lane" ] && "$py" -m ciqkit.lanes finish "$lane" "$1" >/dev/null 2>&1
+  return 0
+}
+log="$(mktemp)"
+trap 'rm -f "$log"; lane_done fail' EXIT
 "${cmd[@]}" 2>&1 | tee "$log"; rc=${PIPESTATUS[0]}
+lane_done "$([ "$rc" -eq 0 ] && echo ok || echo fail)"; lane=""
 echo "---- unit tests: $([ "$rc" -eq 0 ] && echo PASS || echo "FAIL (exit $rc)")" \
      "device=${args[0]:-default} host=${host:-local}"
 grep -iE '(passed|failed|error)' "$log" | tail -5

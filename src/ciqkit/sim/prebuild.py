@@ -70,6 +70,7 @@ class Prebuild:
     # does, rather than leave monkeyc (its own session) building after exit.
     handle: TreeHandle = field(default_factory=TreeHandle)
     reported: bool = False  # its secs went into a chunk's prebuild_s already
+    started_wall: float | None = None  # epoch: when the build really began (STATUS)
 
 
 def root() -> str:

@@ -50,6 +50,7 @@ from .._compat import open_lock_file, try_lock
 from .protocol import Job, Chunk, ChunkKind, JobState, Op
 from .session import SimSession, SimError
 from .. import hold as holdlib
+from .. import lanes as lanes_mod
 from .. import leases as leaselib
 
 # 30 min. Was 10: the daemon restarted 68 times in 5 days, and every fresh
@@ -242,6 +243,13 @@ class Broker:
                       if pb.WORKERS else None)
         self._prebuild_parent_dir: str | None = None
         self._prebuild_parent_lock = threading.Lock()
+        # What STATUS reports as "lanes"/"totals" (read-only; see _tick_lanes_locked).
+        self._lane_job: str | None = None     # job whose chunk the simulator runs
+        self._builds_active = 0               # prebuilds really building now
+        self._lane_tick = time.time()
+        self._tot = {"jobs_done": 0, "jobs_failed": 0, "jobs_cancelled": 0,
+                     "chunks_done": 0, "sim_busy_s": 0.0,
+                     "build_s_off_lane": 0.0, "overlap_s": 0.0}
 
     # ── job selection ─────────────────────────────────────────────────────────
     def _runnable(self):
@@ -351,6 +359,29 @@ class Broker:
 
     def _non_terminal(self):
         return [j for j in self.jobs.values() if j.state not in TERMINAL]
+
+    # ── lane accounting for STATUS ────────────────────────────────────────────
+    def _tick_lanes_locked(self) -> None:
+        """Charge the time since the last event to what was running in it.
+
+        Called at every event that changes what runs (a chunk starts or ends, a
+        build starts or ends), so overlap_s is exact: build-seconds that ran
+        while the simulator lane was busy. build_s_off_lane is charged the same
+        way (not once at a build's end), so a build still running counts and
+        overlap_s can never exceed it."""
+        now = time.time()
+        dt = max(0.0, now - self._lane_tick)
+        self._lane_tick = now
+        self._tot["build_s_off_lane"] += dt * self._builds_active
+        if self._lane_job is not None:
+            self._tot["sim_busy_s"] += dt
+            self._tot["overlap_s"] += dt * self._builds_active
+
+    def _count_terminal_locked(self, state: str) -> None:
+        key = {JobState.DONE: "jobs_done", JobState.FAILED: "jobs_failed",
+               JobState.CANCELLED: "jobs_cancelled"}.get(state)
+        if key:
+            self._tot[key] += 1
 
     # ── builds off the lane (sim/prebuild.py) ─────────────────────────────────
     # A build is a subprocess -- no window, no input, no capture -- so it needs
@@ -572,6 +603,7 @@ class Broker:
             return
         t0 = time.monotonic()
         d = prg = err = git = None
+        counted = False
         try:
             # Checked under the tree lock AND the broker lock: the scheduler
             # marks the lane's SEED / in-lane build (_lane_tree) under the
@@ -585,6 +617,10 @@ class Broker:
                     rec.state = pb.WANT     # picked again once the tree is free
                     self.cond.notify_all()
                     return
+                self._tick_lanes_locked()
+                self._builds_active += 1
+                counted = True
+                rec.started_wall = time.time()
             try:
                 built = _builder.build(rec.app_dir, rec.device, rec.timeout_s,
                                        None, False, tree_handle=rec.handle)
@@ -598,6 +634,9 @@ class Broker:
             lock.release()
         secs = time.monotonic() - t0
         with self.cond:
+            if counted:
+                self._tick_lanes_locked()
+                self._builds_active -= 1
             if rec.state == pb.RUNNING:
                 rec.dir, rec.secs = d, secs
                 if err is None:
@@ -693,6 +732,7 @@ class Broker:
                     j.state = JobState.FAILED
                     j.error = reason
                     j.finished = time.time()
+                    self._count_terminal_locked(JobState.FAILED)
                 self.cond.notify_all()
         except Exception:
             log.exception("failing live jobs on stop failed")
@@ -1325,12 +1365,17 @@ class Broker:
         except Exception:
             pass    # S110: a session without the bookkeeping just reports none
         t0 = time.monotonic()
+        with self.cond:
+            self._tick_lanes_locked()
+            self._lane_job = job.id
         try:
             self._run_chunk(job, chunk)
         finally:
             secs = time.monotonic() - t0
             try:
                 with self.cond:
+                    self._tick_lanes_locked()
+                    self._lane_job = None
                     ok = job.chunk_ix > ix and job.state != JobState.FAILED
                     job.run_s += secs
                     extra = {k: round(v, 1) for k, v in tm.items()}
@@ -1481,6 +1526,7 @@ class Broker:
                 self._job_load_gen[job.id] = self._load_gen
             job.results.append({"kind": chunk.kind, "result": box.get("r")})
             job.chunk_ix += 1
+            self._tot["chunks_done"] += 1
             if chunk.kind == ChunkKind.TEST_BATCH:
                 # A test run that did not come back green is a failed job. The
                 # chunk "ran", but an unreachable simulator, zero tests or a
@@ -1730,6 +1776,7 @@ class Broker:
         if job.state not in TERMINAL:
             job.state = state
             job.finished = time.time()
+            self._count_terminal_locked(state)
             # A job whose chunk is in flight is logged when that chunk's time
             # is in (_timed_chunk), so run_s covers its last chunk too.
             if self._timing_job != job.id:
@@ -2236,10 +2283,12 @@ class Broker:
                               on_hold=on_hold, held_poll_s=held_poll_s)
         if op == Op.STATUS:
             h = self._current_hold()    # outside the lock: file I/O
+            headless = self._headless_registry()    # likewise: file I/O
             with self.lock:
                 jobs = [self._job_brief(j, held=h is not None)
                         for j in self.jobs.values()]
                 cur = self._last_job_id
+                lanes, totals = self._lanes_locked(h, headless)
             # Read once: the scheduler thread reassigns session.current without
             # our lock (a restart sets it to None), so testing it and then
             # reading it again could land on None between the two and turn a
@@ -2248,7 +2297,8 @@ class Broker:
             return {"ok": True, "jobs": jobs, "current": cur,
                     "loaded": list(loaded) if loaded else None,
                     "broker_uptime_s": round(time.time() - _START, 1),
-                    "hold": h.to_dict() if h is not None else None}
+                    "hold": h.to_dict() if h is not None else None,
+                    "lanes": lanes, "totals": totals}
         if op == Op.BUMP:
             with self.cond:
                 j = self.jobs.get(req["job_id"])
@@ -2268,6 +2318,7 @@ class Broker:
                 if j.state not in TERMINAL:
                     j.state = JobState.CANCELLED
                     j.finished = time.time()
+                    self._count_terminal_locked(JobState.CANCELLED)
                     # A chunk already in flight still runs to completion -- the
                     # chunk boundary is the only preemption point -- but no
                     # further chunk of this job will start. If it had seeded,
@@ -2379,7 +2430,89 @@ class Broker:
                 "eta_s": round(j.expected_total_s(), 1), "owner": j.owner,
                 "client_pid": j.client_pid,
                 "held": bool(held) and j.state not in TERMINAL,
+                "progress": {"done": min(j.chunk_ix, len(j.chunks)),
+                             "total": len(j.chunks)},
                 "created": j.created, "started": j.started, "running_s": running_s}
+
+    @staticmethod
+    def _headless_registry() -> tuple[list[dict], list[dict]]:
+        """(live, recent) headless runs from the registry files. Does file I/O,
+        so STATUS calls it before taking the broker lock."""
+        now = time.time()
+        try:
+            return lanes_mod.list_live(now), lanes_mod.list_recent(now)
+        except Exception:
+            log.debug("headless lane registry unreadable", exc_info=True)
+            return [], []
+
+    def _lanes_locked(self, h, headless=([], [])) -> tuple[list[dict], dict]:
+        """STATUS's "lanes" and "totals" (read-only; caller holds the lock).
+        ``headless`` is :meth:`_headless_registry`, read outside the lock.
+
+        One simulator lane; one entry per build worker slot plus a summary
+        entry carrying ``queued``; one per live headless run (lanes.py)."""
+        now = time.time()
+        self._tick_lanes_locked()
+
+        def lane(kind, where, label, **kw):
+            d = {"kind": kind, "where": where, "label": label, "job_id": None,
+                 "client_pid": None, "state": "idle", "started": None,
+                 "running_s": None, "progress": None, "project": None,
+                 "device": None}
+            d.update(kw)
+            return d
+
+        lanes = []
+        j = self.jobs.get(self._lane_job) if self._lane_job else None
+        if j is not None:
+            lanes.append(lane("simulator", "local", "simulator", job_id=j.id,
+                              client_pid=j.client_pid, state="running",
+                              started=j.started,
+                              running_s=(None if j.started is None
+                                         else round(max(0.0, now - j.started), 1)),
+                              progress={"done": min(j.chunk_ix, len(j.chunks)),
+                                        "total": len(j.chunks)},
+                              project=os.path.basename(str(j.app or "").rstrip("/\\"))
+                              or None))
+        else:
+            lanes.append(lane("simulator", "local", "simulator",
+                              state="held" if h is not None else "idle"))
+        running = sorted((r for r in self._prebuilds.values()
+                          if r.state == pb.RUNNING and r.started_wall is not None
+                          and not r.discarded and r.secs == 0.0),
+                         key=lambda r: r.started_wall)
+        waiting = sum(1 for r in self._prebuilds.values()
+                      if r.state == pb.WANT and not r.discarded)
+        for i in range(pb.WORKERS):
+            if i < len(running):
+                r = running[i]
+                bj = self.jobs.get(r.job_id)
+                lanes.append(lane(
+                    "build", "local", f"build {i + 1}", job_id=r.job_id,
+                    client_pid=bj.client_pid if bj else None, state="running",
+                    started=r.started_wall,
+                    running_s=round(max(0.0, now - r.started_wall), 1),
+                    project=os.path.basename(r.app_dir.rstrip("/\\")) or None,
+                    device=r.device))
+            else:
+                lanes.append(lane("build", "local", f"build {i + 1}"))
+        lanes.append(lane("build", "local", "builds waiting", queued=waiting,
+                          state="queued" if waiting else "idle"))
+        live, recent = headless
+        for e in live:
+            lanes.append(lane(
+                "headless", e.get("where") or "local", e.get("label") or "",
+                client_pid=e.get("client_pid"), state="running",
+                started=e.get("started"),
+                running_s=round(max(0.0, now - (e.get("started") or now)), 1),
+                project=e.get("project"), device=e.get("device")))
+        t = {k: (round(v, 1) if isinstance(v, float) else v)
+             for k, v in self._tot.items()}
+        t["builds_waiting"] = waiting
+        t["headless_done"] = len(recent)
+        t["headless_passed"] = sum(1 for e in recent if e.get("ok"))
+        t["headless_failed"] = sum(1 for e in recent if not e.get("ok"))
+        return lanes, t
 
     def _job_full(self, j: Job, held: bool = False) -> dict:
         d = self._job_brief(j, held=held)

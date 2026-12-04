@@ -605,6 +605,27 @@ ciqkit sim quit --force    # close it even while jobs are using it (cancels them
 ```
 
 Closes the Connect IQ simulator and confirms it is gone. It never starts a broker
+The reply also says what runs in parallel. All of it is the broker's own data,
+read-only, never accepted from a request. Each job carries `progress`
+(`{done, total}` chunks). `lanes` is a list of `{kind, where, label, job_id,
+client_pid, state, started, running_s, progress, project, device}`:
+
+* `simulator` (`where: "local"`): the running job with its chunk progress, else
+  `state` `idle` or `held`.
+* `build`: one entry per build worker slot (`CIQSIM_BUILD_WORKERS`) with the job,
+  project basename, device and seconds so far, or `idle`; plus a summary entry
+  (`label: "builds waiting"`) whose `queued` is the number of builds waiting.
+* `headless`: one per live `scripts/unit_tests_headless.sh` run, `where` the host
+  (`local` or the machine name). The script registers through `ciqkit.lanes`
+  (JSON files under `<runtime dir>/lanes/`, dead pids dropped, finished runs kept
+  15 minutes); `client_pid` is the script's parent, the agent's shell.
+
+`totals` counts since broker start: `jobs_done`, `jobs_failed`, `jobs_cancelled`,
+`chunks_done`, `sim_busy_s`, `build_s_off_lane` (summed build seconds),
+`overlap_s` (build seconds that ran while the simulator lane was busy: the time
+parallelism saved), `builds_waiting`, and `headless_done` / `headless_passed` /
+`headless_failed` for runs finished in the last 15 minutes.
+
 or a simulator. stdout is one JSON object, stderr one line for a person:
 `{ok, was_running, still_running, cancelled, hold, via}`, where `via` is `broker`
 or `direct`.

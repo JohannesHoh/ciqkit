@@ -1454,6 +1454,31 @@ def _describe_hold(h: dict) -> str:
         return json.dumps(h)
 
 
+def _print_lanes(st):
+    """The lanes (what runs in parallel, where) and totals since broker start."""
+    for ln in st.get("lanes") or []:
+        pr = ln.get("progress")
+        bits = [ln.get("state") or "-"]
+        if ln.get("queued"):
+            bits.append(f"{ln['queued']} waiting")
+        if ln.get("project"):
+            bits.append(ln["project"] + (f"/{ln['device']}" if ln.get("device") else ""))
+        if pr:
+            bits.append(f"{pr['done']}/{pr['total']} chunks")
+        if ln.get("running_s") is not None:
+            bits.append(f"{ln['running_s']}s")
+        if ln.get("job_id"):
+            bits.append(f"job {ln['job_id']}")
+        print(f"  lane {ln['kind']:9} {str(ln.get('where')):8} " + "  ".join(bits))
+    t = st.get("totals")
+    if t:
+        print(f"  totals: {t.get('jobs_done', 0)} done, {t.get('jobs_failed', 0)} failed, "
+              f"{t.get('jobs_cancelled', 0)} cancelled; {t.get('chunks_done', 0)} chunks; "
+              f"sim busy {t.get('sim_busy_s', 0)}s; builds off-lane "
+              f"{t.get('build_s_off_lane', 0)}s, {t.get('overlap_s', 0)}s of it "
+              f"overlapped the simulator")
+
+
 def _print_status(st):
     if not st.get("ok"):
         print(json.dumps(st))
@@ -1461,6 +1486,7 @@ def _print_status(st):
     print(f"loaded: {st.get('loaded')}   current job: {st.get('current')}")
     if st.get("hold"):
         print(f"hold: {_describe_hold(st['hold'])}")
+    _print_lanes(st)
     rows = sorted(st.get("jobs", []), key=lambda j: (j["state"] != "running", j["eff"]))
     if not rows:
         print("  (no jobs)")
