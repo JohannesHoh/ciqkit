@@ -266,7 +266,8 @@ TOOLS = [
         "name": "ciqsim_test",
         "description": "Run a CIQ unit-test build (monkeydo -t) through the broker "
                        "at BATCH priority and return a structured pass/fail report. "
-                       "Preemptible by an urgent screenshot."
+                       "Preemptible by an urgent screenshot. Tests that need no screen can run "
+                       "in parallel off the broker: docs/unit-tests-headless.md."
                        " A `held` result means the user has the computer, not a failure.",
         "inputSchema": {
             "type": "object",

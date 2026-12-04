@@ -274,6 +274,7 @@ simulator yet. Split the work: run your unit tests headless in Linux CI with
 image + [GitHub Action](https://github.com/matco/action-connectiq-tester)), and
 run the static checks there on screenshots committed as baselines; capture and
 navigate the screens with ciqkit on a macOS or Windows machine.
+Routing rule and a runnable script: [docs/unit-tests-headless.md](docs/unit-tests-headless.md).
 
 What differs on Windows, so nothing here surprises you:
 
