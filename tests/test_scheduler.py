@@ -187,9 +187,9 @@ def _run_broker():
     # tag the label onto the fake before each chunk via a wrapper on _dispatch
     orig = b._dispatch
 
-    def dispatch(job, chunk):
+    def dispatch(job, chunk, *a):
         fake._label = job.label
-        return orig(job, chunk)
+        return orig(job, chunk, *a)
     b._dispatch = dispatch
     th = threading.Thread(target=b.scheduler, daemon=True)
     th.start()
@@ -1200,6 +1200,7 @@ class _FailingRestore(FakeSession):
     def restore(self):
         with self.lock:
             self.restores += 1
+            self.__dict__.setdefault("restore_starts", []).append(time.monotonic())
         if self.fail:
             raise OSError("file is locked")
         self.seeded = False
@@ -1283,17 +1284,24 @@ def test_restore_retries_back_off_and_do_not_block_other_work(monkeypatch, tmp_p
         b.handle({"op": Op.SUBMIT, "job": seeder.to_dict()})
         assert _wait_done(b, seeder.id, timeout=5).state == JobState.DONE
         _wait_for(lambda: fake.restores >= 1, what="the first restore")
-        t0 = time.time()
         free = _mk("appF", "free", Priority.NORMAL, 2)   # a prg: not gated
         b.handle({"op": Op.SUBMIT, "job": free.to_dict()})
         assert _wait_done(b, free.id, timeout=5).state == JobState.DONE, \
             "a job the seed does not gate waited on the restore backoff"
-        time.sleep(max(0.0, 1.2 - (time.time() - t0)))
-        n = fake.restores
-        # At 0, +0.2, +0.6, +1.0 (capped at 0.4): about four. Back to back it
-        # was one per loop round -- hundreds -- and idle, none at all.
-        assert 2 <= n <= 8, f"{n} restore attempts in ~1.2 s"
-        assert b._restore_pending and b._restore_failures == n
+        # Judged on when each attempt started, not on how many fit a wall-clock
+        # window (which a loaded machine stretched: too few, a flaky failure).
+        # Idle, there were none after the first: waiting for four proves the
+        # retries come by themselves.
+        _wait_for(lambda: b._restore_failures >= 4, what="four restore attempts")
+        with b.cond:
+            assert b._restore_pending
+            starts = list(fake.restore_starts[:4])
+        # Each retry is due only a backoff after the previous attempt FAILED,
+        # i.e. after it started: 0.2, 0.4, then capped at 0.4. Back to back it
+        # was one per loop round -- milliseconds apart.
+        gaps = [later - earlier for earlier, later in zip(starts, starts[1:])]
+        for gap, due in zip(gaps, (0.2, 0.4, 0.4)):
+            assert gap >= due - 0.02, f"retried after {gap:.3f}s, backoff {due}s: {gaps}"
     finally:
         fake.fail = False
         b.handle({"op": Op.SHUTDOWN})
@@ -2058,6 +2066,59 @@ def test_shutdown_kills_a_build_in_flight(tmp_path, monkeypatch):
     assert time.time() - t0 < 4, "shutdown waited for the build instead of killing it"
 
 
+class _LaneBuildSession(FakeSession):
+    """An in-lane build that runs until its tree handle is killed."""
+
+    def __init__(self):
+        super().__init__()
+        self.handles = []
+
+    def build(self, *a, tree_handle=None, **k):
+        self.handles.append(tree_handle)
+        end = time.time() + 10
+        while not (tree_handle is not None and tree_handle.killed) and time.time() < end:
+            time.sleep(0.02)
+        raise broker_mod.SimError("build failed: killed")
+
+
+def test_an_in_lane_build_is_killed_when_its_chunk_times_out(tmp_path):
+    """A TEST_BATCH builds in the lane; abandoned on timeout, its monkeyc
+    (own session / job object) went on writing bin/ beside the next job."""
+    fake = _LaneBuildSession()
+    b = Broker(session=fake)
+    th = threading.Thread(target=b.scheduler, daemon=True)
+    th.start()
+    job = Job(app="appT", label="tb", chunks=[
+        Chunk(ChunkKind.TEST_BATCH, {"app_dir": str(tmp_path / "projT"),
+                                     "device": "venu3"}, expected_s=0.1, max_s=1)])
+    b.handle({"op": Op.SUBMIT, "job": job.to_dict()})
+    done = _wait_done(b, job.id)
+    b.handle({"op": Op.SHUTDOWN})
+    th.join(10)
+    assert done.state == JobState.FAILED
+    assert len(fake.handles) == 1 and fake.handles[0] is not None
+    assert fake.handles[0].killed, "the abandoned in-lane build was left running"
+    assert not b._lane_builds
+
+
+def test_teardown_kills_an_in_lane_build_without_calling_the_session(tmp_path):
+    """_stop_prebuilds runs from teardown (possibly on the signal thread while a
+    chunk still builds): it kills the lane build's tree, never the session."""
+    fake = _LaneBuildSession()
+    b = Broker(session=fake)
+    job = Job(app="appT", label="tb", chunks=[
+        Chunk(ChunkKind.TEST_BATCH, {"app_dir": str(tmp_path / "projT"),
+                                     "device": "venu3"}, expected_s=0.1, max_s=20)])
+    runner = threading.Thread(target=b._run_chunk, args=(job, job.chunks[0]), daemon=True)
+    runner.start()
+    _wait_for(lambda: fake.handles, what="the in-lane build started")
+    calls_before = list(fake.log)
+    b._stop_prebuilds()
+    runner.join(10)
+    assert fake.handles[0].killed
+    assert fake.log == calls_before
+
+
 def test_a_load_of_a_prg_in_a_tree_being_built_waits_for_the_build(tmp_path):
     """--prg <tree>/bin/NAME.prg is the file a prebuild of that tree rewrites:
     pushing it mid-build pushes half a file, or another job's build."""
@@ -2231,3 +2292,77 @@ def test_two_spellings_of_one_checkout_are_one_tree(tmp_path):
 def test_the_idle_exit_default_is_half_an_hour():
     if "CIQSIM_IDLE_EXIT_S" not in os.environ:
         assert broker_mod.IDLE_EXIT_S == 1800
+
+
+def test_true_case_is_memoised_and_a_submit_clears_it(tmp_path, monkeypatch):
+    """_realdir runs several times per job per scheduler round under the
+    broker lock; listing every ancestor each time was the cost."""
+    real = tmp_path / "MemoProj"
+    real.mkdir()
+    broker_mod._true_case.cache_clear()
+    key = broker_mod._realdir(str(real))
+    calls = []
+    orig = os.listdir
+
+    def listdir(p="."):
+        calls.append(p)
+        return orig(p)
+    monkeypatch.setattr(broker_mod.os, "listdir", listdir)
+    assert broker_mod._realdir(str(real)) == key
+    assert calls == [], "the second _realdir of one tree listed directories again"
+    b = Broker(session=FakeSession())
+    b.handle({"op": Op.SUBMIT, "job": _mk("appM", "m", Priority.BATCH, 1).to_dict()})
+    assert broker_mod._realdir(str(real)) == key
+    assert calls, "a submit should clear the memo"
+
+
+def _fsencode_takes_surrogates() -> bool:
+    try:
+        os.fsencode("proj\ud800x")
+    except UnicodeError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("bad", [
+    "proj\0x",
+    pytest.param("proj\ud800x", marks=pytest.mark.skipif(
+        _fsencode_takes_surrogates(),
+        reason="Windows encodes file names as utf-8 with surrogatepass (PEP 529): "
+               "a lone surrogate is a nameable path there, so it is not refused")),
+])
+def test_validate_job_refuses_paths_the_os_cannot_take(bad):
+    job = Job(app="a", chunks=[Chunk(ChunkKind.LOAD, {"app_dir": bad}, max_s=5)])
+    errs = proto.validate_job(job)
+    assert any("app_dir" in e for e in errs), errs
+    job = Job(app="a", chunks=[Chunk(ChunkKind.TEST_BATCH, {"prg": bad}, max_s=5)])
+    assert any("prg" in e for e in proto.validate_job(job))
+
+
+@pytest.mark.parametrize("bad", ["proj\0x", "proj\ud800x"])
+def test_an_unusable_path_fails_its_job_never_the_scheduler(tmp_path, monkeypatch, bad):
+    """Past validation (defence in depth), _realdir on the scheduler thread and
+    inside SUBMIT used to raise ValueError / UnicodeEncodeError and stop the
+    broker."""
+    monkeypatch.setattr(proto, "validate_job", lambda job: [])
+    assert broker_mod._realdir(bad)     # never raises
+    assert broker_mod._prg_dir(bad + ".prg") is not None
+    b, fake, th = _run_broker()
+    jobs = [Job(app="appX", label="x", chunks=[
+                Chunk(ChunkKind.SEED, {"app_dir": bad}, expected_s=0.1, max_s=5),
+                Chunk(ChunkKind.LOAD, {"app_dir": bad, "device": "venu3"},
+                      expected_s=0.1, max_s=5)]),
+            Job(app="appY", label="y", chunks=[
+                Chunk(ChunkKind.LOAD, {"prg": bad + ".prg", "device": "venu3"},
+                      expected_s=0.1, max_s=5)]),
+            _built_job("z", Priority.NORMAL, bad)]
+    for j in jobs:
+        r = b.handle({"op": Op.SUBMIT, "job": j.to_dict()})
+        assert r.get("ok"), r
+    for j in jobs:
+        _wait_done(b, j.id)
+    after = _mk("appA", "after", Priority.NORMAL, 1)
+    b.handle({"op": Op.SUBMIT, "job": after.to_dict()})
+    assert _wait_done(b, after.id).state == JobState.DONE
+    assert th.is_alive(), "a bad path stopped the scheduler"
+    b.handle({"op": Op.SHUTDOWN})

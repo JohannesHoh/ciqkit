@@ -573,14 +573,27 @@ def pin(entry: dict, dest: str | None = None, *, reason: str = "",
                 fh.write(log_text)
         prg = entry.get("prg")
         # The bytes that were pushed: the private copy while it exists, else
-        # the checkout's build -- only if it still IS that build (a later
-        # build rewrites the same bin/ path).
-        for cand in (entry.get("pushed_prg"), prg):
-            if (cand and os.path.isfile(cand)
-                    and (not entry.get("pushed_prg") or not entry.get("prg_sha256")
-                         or _sha256(cand) == entry["prg_sha256"])):
+        # the checkout's build -- only if it still IS that build. Checked for
+        # every entry, not only one with a private copy: a later build rewrites
+        # the same bin/ path whoever pushed, and pinning those bytes as the
+        # crashing build is evidence of something that never ran. No recorded
+        # hash (the .prg was missing at snapshot time) means unverifiable:
+        # nothing is pinned, and PIN.json says why.
+        want = entry.get("prg_sha256")
+        prg_pinned, prg_note = None, None
+        cands = [c for c in (entry.get("pushed_prg"), prg) if c and os.path.isfile(c)]
+        for cand in cands:
+            if want and _sha256(cand) == want:
                 shutil.copy2(cand, os.path.join(out, os.path.basename(cand)))
+                prg_pinned = os.path.basename(cand)
                 break
+        else:
+            if cands:
+                prg_note = (f"{cands[-1]} is not the build that ran (sha256 differs)"
+                            if want else
+                            "no sha256 was recorded for the pushed .prg, so no file "
+                            "on disk can be shown to be it")
+                prg_note += "; not pinned"
         # storage as the run left it -- the "after" half of the evidence
         name = entry["storage_name"]
         for rel in storage_files(name):
@@ -590,6 +603,8 @@ def pin(entry: dict, dest: str | None = None, *, reason: str = "",
         _write_json(os.path.join(out, "PIN.json"), {
             "snapshot": entry["id"], "storage_name": name, "reason": reason,
             "pinned_at": _now_iso(), "app": entry.get("app"), "git": entry.get("git"),
+            "prg_pinned": prg_pinned,
+            **({"prg_note": prg_note} if prg_note else {}),
             "replay": f"ciqkit storage restore {out}/pre-run  "
                       f"# then push {os.path.basename(prg) if prg else name.lower() + '.prg'}"})
         ep = os.path.join(entry["dir"], _ENTRY)

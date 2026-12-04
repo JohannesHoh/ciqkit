@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 import uuid
 from dataclasses import dataclass, field, asdict
@@ -467,6 +468,22 @@ def prebuild_budget_s(job: Job) -> float:
     return job.chunks[ix].max_s if ix is not None else 0.0
 
 
+# Chunk args the broker treats as filesystem paths (it resolves some of them
+# itself, on the scheduler thread). See path_error.
+PATH_ARGS = ("prg", "app_dir", "project", "fit", "out_dir")
+
+
+def path_error(p: str) -> str | None:
+    """Why ``p`` can never name a file on this OS, or None."""
+    if "\0" in p:
+        return "must not contain a NUL character"
+    try:
+        os.fsencode(p)
+    except UnicodeError:
+        return "is not encodable as a file name (a lone surrogate?)"
+    return None
+
+
 def validate_job(job: Job) -> list[str]:
     """Everything wrong with a submitted job, empty when it can be queued.
 
@@ -513,6 +530,13 @@ def validate_job(job: Job) -> list[str]:
             for a in alts:
                 if (v := c.args.get(a)) is not None and not isinstance(v, str):
                     errs.append(f"{where}: {a} must be a string, got {type(v).__name__}")
+        # A path the OS cannot take: an embedded NUL (ValueError) or a lone
+        # surrogate JSON can carry but os.fsencode cannot encode
+        # (UnicodeEncodeError). The broker resolves these paths on its
+        # scheduler thread, where either exception used to stop the daemon.
+        for a in PATH_ARGS:
+            if isinstance(v := c.args.get(a), str) and (e := path_error(v)):
+                errs.append(f"{where}: {a} {e}")
         if c.kind == ChunkKind.ACT:
             errs.extend(step_errors(c.args, where))
         elif c.kind == ChunkKind.LOAD and c.args.get("fit") is not None:

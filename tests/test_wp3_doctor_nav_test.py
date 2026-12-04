@@ -292,7 +292,7 @@ def test_broker_builds_before_running_tests(env, proj):
     calls = []
 
     class S:
-        def build(self, app_dir, device, timeout_s=0, tests=False):
+        def build(self, app_dir, device, timeout_s=0, tests=False, tree_handle=None):
             calls.append(("build", app_dir, device, tests))
             return "/x/bin/MyApp-test.prg"
 

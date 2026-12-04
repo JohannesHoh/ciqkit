@@ -337,6 +337,25 @@ def test_a_private_copys_journal_names_the_checkout_build(sim, tmp_path, monkeyp
     assert _read(out, "cap-venu3.prg") == b"build-1"
 
 
+def test_pin_verifies_the_prg_without_a_private_copy_too(sim, tmp_path):
+    """A plain --prg / in-lane build has no pushed_prg; the hash check was
+    skipped for it, so a later build over bin/ was pinned as the crasher."""
+    prg = tmp_path / "proj" / "bin" / "cap-venu3.prg"
+    prg.parent.mkdir(parents=True)
+    prg.write_bytes(b"build-1")
+    e = storage.snapshot(str(prg), kind="load")
+    assert e["pushed_prg"] is None and e["prg_sha256"]
+    prg.write_bytes(b"build-2")
+    out = storage.pin(e, str(tmp_path / "pin"), reason="crash")
+    assert "cap-venu3.prg" not in os.listdir(out)
+    meta = json.load(open(os.path.join(out, "PIN.json")))
+    assert meta["prg_pinned"] is None and "sha256 differs" in meta["prg_note"]
+    prg.write_bytes(b"build-1")
+    out = storage.pin(e, str(tmp_path / "pin2"), reason="crash")
+    assert _read(out, "cap-venu3.prg") == b"build-1"
+    assert json.load(open(os.path.join(out, "PIN.json")))["prg_pinned"] == "cap-venu3.prg"
+
+
 def test_a_private_copys_journal_keeps_the_git_state_taken_at_build(sim, tmp_path, monkeypatch):
     """The checkout may be seeded, committed or switched between the build and
     the LOAD (or a rewind's re-push): the entry carries what the build saw."""

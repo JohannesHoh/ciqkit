@@ -376,11 +376,49 @@ def test_a_crash_found_by_the_scan_after_the_input_fails_the_act(monkeypatch):
     assert len(inputs) == 1 and s.current is None
 
 
-def test_a_crash_the_screen_changed_into_does_not_confirm_the_act(monkeypatch):
+def test_a_frame_diff_alone_does_not_confirm_an_act_the_simulator_crashed_in(monkeypatch):
+    """A crash changes the screen by itself (the window vanishes), so a bare
+    frame diff plus a crash dialog is not proof the gesture landed."""
     s = _session_with_fake_screen(monkeypatch, changed=True, ocr_result=None)
-    _scan_notes_crash_after_input(monkeypatch, "simulator")
+    s.current = ("app", "venu3")
+    inputs = _scan_notes_crash_after_input(monkeypatch, "simulator")
     r = s.act("tap", delay=0, settle_s=0)
-    assert r["ok"] is False and "crashed" in r["reason"]
+    assert r["ok"] is False and r["confirmed"] is False and "crashed" in r["reason"]
+    assert len(inputs) == 1 and s.current is None
+
+
+def test_an_anchored_act_stays_ok_when_the_simulator_crashes_after(monkeypatch):
+    """The anchor was read off the screen: the gesture landed. It stays ok,
+    flagged, and the app is no longer taken as loaded."""
+    s = _session_with_fake_screen(monkeypatch, changed=True, ocr_result=True)
+    s.current = ("app", "venu3")
+    inputs = _scan_notes_crash_after_input(monkeypatch, "simulator")
+    r = s.act("tap", anchor=["TOTAL"], delay=0, settle_s=0)
+    assert r["ok"] is True and r["confirmed"] is True
+    assert r.get("simulator_crashed") is True and r.get("crashed_after_landing") is True
+    assert len(inputs) == 1 and s.current is None
+
+
+def test_reach_stops_at_the_step_the_simulator_crashed_in(monkeypatch):
+    """The remaining steps would run against a dead simulator (or a bare one
+    relaunched by the next input) and the recipe could end ok."""
+    s = _session_with_fake_screen(monkeypatch, changed=True, ocr_result=True)
+    inputs = _scan_notes_crash_after_input(monkeypatch, "simulator")
+    steps = [{"kind": "tap", "anchor": ["TOTAL"]} for _ in range(3)]
+    r = s.reach(steps)
+    assert r["ok"] is False and "crashed" in r["error"] and "step 1 of 3" in r["error"]
+    assert len(inputs) == 1 and len(r["steps"]) == 1 and s.current is None
+
+
+def test_an_unconfirmed_act_fails_fast_when_the_simulator_crashes(monkeypatch):
+    """Not confirmed and the simulator crashed: no re-send can land."""
+    s = _session_with_fake_screen(monkeypatch, changed=False, ocr_result=None)
+    s.current = ("app", "venu3")
+    monkeypatch.setattr(SimSession, "_pixels_changed", lambda *a, **k: False)
+    inputs = _scan_notes_crash_after_input(monkeypatch, "simulator")
+    r = s.act("tap", delay=0, settle_s=0, retries=2)
+    assert r["ok"] is False and r["confirmed"] is False and "crashed" in r["reason"]
+    assert len(inputs) == 1 and s.current is None
 
 
 def test_a_helper_crash_does_not_fail_the_act(monkeypatch):

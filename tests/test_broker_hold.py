@@ -56,9 +56,9 @@ def _start(fake=None):
     b = Broker(session=fake)
     orig = b._dispatch
 
-    def dispatch(job, chunk):
+    def dispatch(job, chunk, *a):
         fake._label = job.label
-        return orig(job, chunk)
+        return orig(job, chunk, *a)
     b._dispatch = dispatch
     threading.Thread(target=b.scheduler, daemon=True).start()
     return b, fake
@@ -172,7 +172,11 @@ def test_a_live_seed_is_restored_for_the_hold_and_reapplied_on_resume(broker, tm
     _wait_for(lambda: ("S", "ACT") in fake.log, what="an ACT after the seed")
     assert fake.seeded
     hold.set_hold(indefinite=True)
-    _wait_for(lambda: not fake.seeded, what="the seed restored for the hold")
+    # fake.seeded drops inside the session's restore; the broker clears
+    # _restore_pending only after that call returns, so waiting on the fake
+    # alone raced the assertion below (seen under load).
+    _wait_for(lambda: not fake.seeded and not b._restore_pending,
+              what="the seed restored for the hold")
     with b.lock:
         assert j.chunk_ix == 0 and j.chunks[0].kind == ChunkKind.SEED
         assert j.results == []

@@ -27,6 +27,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import dataclasses
+import functools
 import io
 import logging
 import math
@@ -44,6 +45,7 @@ from . import protocol as proto
 from . import seedjournal
 from . import storage
 from . import transport
+from .. import _compat
 from .._compat import open_lock_file, try_lock
 from .protocol import Job, Chunk, ChunkKind, JobState, Op
 from .session import SimSession, SimError
@@ -183,6 +185,12 @@ class Broker:
         self._last_job_id = None        # for preempt bookkeeping
         self._zombie = None             # worker thread of a timed-out chunk
         self._zombie_why = ("chunk-timeout", "-", "")   # (reason, job, detail)
+        # One TreeHandle per chunk in flight, handed to its in-lane build (a
+        # seeded/unprebuilt LOAD, a TEST_BATCH). Killing it never touches the
+        # session: it only kills the build's process tree, which
+        # run_killing_tree started in its own session / job object and so
+        # nothing else would take down -- see _stop_prebuilds and _run_chunk.
+        self._lane_builds: set = set()
         self._seed_job_id = None        # job whose SEED patch is currently applied
         self._seed_app_dir = None       # realpath of the tree that patch is in
         # Bumped by every chunk that replaces the app running in the simulator
@@ -402,7 +410,7 @@ class Broker:
         trees = {r.tree for r in self._prebuilds.values()}
         if not trees:
             return None
-        d = _realdir(os.path.dirname(os.path.abspath(prg)))
+        d = _prg_dir(prg)
         hits = [t for t in trees if _under(d, t)]
         return max(hits, key=len) if hits else None
 
@@ -835,7 +843,7 @@ class Broker:
                 self._lane_tree = self._chunk_tree(job, job.chunk_ix)
                 ca = chunk.args or {}
                 self._lane_prg_dir = (
-                    _realdir(os.path.dirname(os.path.abspath(ca["prg"])))
+                    _prg_dir(ca["prg"])
                     if chunk.kind in (ChunkKind.LOAD, ChunkKind.TEST_BATCH)
                     and ca.get("prg") else None)
             # Execute the chunk OUTSIDE the lock (may take seconds).
@@ -1342,12 +1350,31 @@ class Broker:
                 log.debug("chunk timing failed", exc_info=True)
 
     def _run_chunk(self, job: Job, chunk: Chunk):
-        box, t = self._in_worker(lambda: self._dispatch(job, chunk), chunk.max_s)
-        # One reading of the worker's liveness for every decision below. Read
-        # twice, a SEED worker finishing between the reads was both recorded as
-        # the live owner and had its restore scheduled -- the next loop round
-        # then restored the patch out from under the job that still needs it.
-        alive = t.is_alive()
+        handle = _compat.TreeHandle()
+        with self.cond:
+            self._lane_builds.add(handle)
+        try:
+            box, t = self._in_worker(lambda: self._dispatch(job, chunk, handle),
+                                     chunk.max_s)
+            # One reading of the worker's liveness for every decision, taken
+            # BEFORE the kill below (which may let the worker end at once). Read
+            # twice, a SEED worker finishing between the reads was both
+            # recorded as the live owner and had its restore scheduled -- the
+            # next loop round then restored the patch out from under the job
+            # that still needs it.
+            alive = t.is_alive()
+            if alive:
+                # Abandoned on timeout: a build still running would go on
+                # writing the tree's bin/ beside whatever runs next (the
+                # zombie restart only unblocks GUI calls). Kill its tree; the
+                # worker's build call then returns with an error.
+                handle.kill()
+        finally:
+            with self.cond:
+                self._lane_builds.discard(handle)
+        self._finish_chunk(job, chunk, box, t, alive)
+
+    def _finish_chunk(self, job: Job, chunk: Chunk, box: dict, t, alive: bool):
         # A chunk the user's hold interrupted is not a failure. The gesture and
         # lease layers raise SimulatorHeld, possibly wrapped in a SimError; but a
         # session step may also have swallowed it and failed on what it saw
@@ -1470,7 +1497,8 @@ class Broker:
             self.cond.notify_all()
 
     # ── chunk dispatch ────────────────────────────────────────────────────────
-    def _dispatch(self, job: Job, chunk: Chunk):
+    def _dispatch(self, job: Job, chunk: Chunk,
+                  build_handle: _compat.TreeHandle | None = None):
         # Optional arguments are passed only when the chunk carries them, so a
         # default lives in exactly one place -- the SimSession signature -- and
         # cannot drift from a fallback copied in here. Each kind still names
@@ -1543,7 +1571,7 @@ class Broker:
                 # build as this job's verified screen.
                 with self._tree_locked(a["app_dir"], left()):
                     prg = s.build(a["app_dir"], a.get("device", job.device),
-                                  timeout_s=left())
+                                  timeout_s=left(), tree_handle=build_handle)
                 built = True
                 tm["build_s"] = time.monotonic() - t0
             # A freshly-built prg must be pushed even if the same app is "warm":
@@ -1598,7 +1626,8 @@ class Broker:
                 # tree's bin/, hence the tree lock.
                 with self._tree_locked(a["app_dir"], left()):
                     prg = s.build(a["app_dir"], a.get("device", job.device),
-                                  timeout_s=left(), tests=True)
+                                  timeout_s=left(), tests=True,
+                                  tree_handle=build_handle)
             # What the build left over, not max_s afresh: handing both calls
             # the whole budget let build + tests run up to twice max_s, so any
             # run needing more than max_s in total hit the zombie path and a
@@ -2094,6 +2123,10 @@ class Broker:
         it removes its copy itself when it returns (discarded)."""
         with self.cond:
             handles = [r.handle for r in self._prebuilds.values()]
+            # In-lane builds too (a teardown from a second signal can run
+            # beside a chunk still building). Only the process tree is killed;
+            # the session itself is never called from here.
+            handles += list(self._lane_builds)
         for h in handles:
             h.kill()        # a build not started yet is killed as it starts
         if self._pool is not None:
@@ -2139,6 +2172,7 @@ class Broker:
                 return _bad("submit needs a job object")
             job = Job.from_dict(req["job"])
             job.client_pid = client_pid
+            _true_case.cache_clear()    # see _true_case: renames since are seen
             errs = proto.validate_job(job)
             if errs:
                 return proto.error_reply(proto.E_INVALID,
@@ -2394,16 +2428,43 @@ def _realdir(path: str | None) -> str | None:
     (the drive letter, a path that does not exist yet)."""
     if not path:
         return None
-    return os.path.normcase(_true_case(os.path.realpath(os.path.abspath(path))))
+    try:
+        return os.path.normcase(_true_case(os.path.realpath(os.path.abspath(path))))
+    except (ValueError, UnicodeError, OSError):
+        # A path the OS cannot take (embedded NUL, unencodable surrogate).
+        # validate_job refuses those, but this runs on the scheduler thread and
+        # inside SUBMIT, where raising stopped the broker: key it as typed
+        # instead, and let the chunk that uses it fail in its own worker.
+        return _abspath(path)
 
 
+def _abspath(path: str) -> str:
+    """os.path.abspath that never raises (Windows' _getfullpathname does on
+    a NUL); the scheduler-thread callers only need a stable key."""
+    try:
+        return os.path.abspath(path)
+    except (ValueError, UnicodeError, OSError):
+        return path
+
+
+def _prg_dir(prg: str) -> str | None:
+    """The _realdir key of the directory a given .prg lies in."""
+    return _realdir(os.path.dirname(_abspath(prg)))
+
+
+@functools.lru_cache(maxsize=512)
 def _true_case(path: str) -> str:
     """``path`` with each existing component spelled as the directory lists it.
 
     Only where the typed name resolves but is not listed verbatim, i.e. on a
     case-insensitive filesystem: on a case-sensitive one ``App`` and ``app``
     are two directories, and a name that does not resolve is left as typed.
-    One listdir per component; the trees a broker sees are a handful."""
+
+    One listdir per component, which _realdir pays several times per job per
+    scheduler round, under the broker lock -- hence the memo, keyed on the
+    resolved path (so still one key per tree). A directory's case rarely
+    changes; SUBMIT clears the memo, so a rename (or a tree created since) is
+    seen by the next job submitted."""
     drive, rest = os.path.splitdrive(path)
     sep = os.sep
     cur = drive + sep if rest.startswith(("/", "\\")) else drive

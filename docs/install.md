@@ -219,7 +219,7 @@ keeps running and still writes its output. Collect it with `ciqkit sim wait
 <id>`; finished jobs stay answerable for 15 minutes
 (`CIQSIM_JOB_RETENTION_S`).
 
-The broker also exits on its own after 10 minutes idle
+The broker also exits on its own after 30 minutes idle
 (`CIQSIM_IDLE_EXIT_S`).
 
 ## Environment variables
@@ -233,7 +233,7 @@ The broker also exits on its own after 10 minutes idle
 | `CIQKIT_OCR_LANG` | Windows OCR language for `--anchor` (default `en`; needs that Windows OCR language pack) |
 | `CIQSIM_SOCK` | Broker socket path (on Windows: its endpoint file). Only override if you understand [SECURITY.md](../SECURITY.md) |
 | `CIQSIM_TRANSPORT` | `tcp` forces the Windows control channel on POSIX too (used by the test suite) |
-| `CIQSIM_IDLE_EXIT_S` | Seconds of idleness before the broker exits (default 600) |
+| `CIQSIM_IDLE_EXIT_S` | Seconds of idleness before the broker exits (default 1800) |
 | `CIQSIM_JOB_RETENTION_S` | How long a finished job stays visible in `sim status` and answerable by `sim wait` (default 900) |
 | `CIQSIM_ZOMBIE_GRACE_S` | How long to wait for a timed-out chunk's worker to stop before running the next job anyway (default 60) |
 | `CIQKIT_SESSION_LABEL` | Name shown as the holder in `ciqkit sim status` and `ciqkit lease status` |

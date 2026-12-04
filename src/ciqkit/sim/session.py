@@ -289,7 +289,7 @@ class SimSession:
     # ── build (minimal; caller may pre-build instead) ──────────────────────────
     def build(self, app_dir: str, device: str = DEFAULT_DEVICE,
               timeout_s: float = 300.0, build_cmd: str | None = None,
-              tests: bool = False) -> str:
+              tests: bool = False, tree_handle=None) -> str:
         """Run the project's own build command and return the built .prg path.
 
         This EXECUTES a script from the project directory (by default
@@ -311,7 +311,11 @@ class SimSession:
         last week's binary. It loads, the screen changes, verification passes,
         and the screenshot is of something you never built.
         """
-        return _builder.build(app_dir, device, timeout_s, build_cmd, tests)
+        # tree_handle (a _compat.TreeHandle) lets the broker kill this build's
+        # process tree from its shutdown / chunk-timeout path without calling
+        # into the session.
+        return _builder.build(app_dir, device, timeout_s, build_cmd, tests,
+                              tree_handle=tree_handle)
 
     # ── load + verify ──────────────────────────────────────────────────────────
     @_with_dismissed
@@ -883,7 +887,10 @@ class SimSession:
 
         A simulator crash dialog dismissed during the gesture fails it at
         once (``_crashed``): the app is gone, so no re-send can land, and a
-        screen that "changed" into the crash is no proof of the gesture.
+        screen that "changed" into the crash is no proof of the gesture. Only
+        an anchor read from the screen outranks the crash: that gesture stays
+        ok, flagged ``simulator_crashed`` (``_landed_then_crashed``), with the
+        loaded app forgotten.
         """
         if settle_s is None:
             settle_s = self.SETTLE_S
@@ -936,20 +943,18 @@ class SimSession:
                 # Keying this on `anchor is None` instead made a machine without
                 # an OCR backend fail every anchored gesture outright -- an
                 # anchor gating a result it was only ever meant to confirm.
+                if anchor_ok is True or (anchor_ok is None and changed):
+                    return self._landed_then_crashed(
+                        {"ok": True, "confirmed": True, "changed": changed,
+                         "anchor": anchor_ok, "attempts": attempt + 1}, mark)
                 if (crash := self._crashed(mark, attempt + 1)) is not None:
                     return crash
-                if anchor_ok is True or (anchor_ok is None and changed):
-                    if (crash := self._scan_crash(mark, attempt + 1)) is not None:
-                        return crash
-                    return {"ok": True, "confirmed": True, "changed": changed,
-                            "anchor": anchor_ok, "attempts": attempt + 1}
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(self.SETTLE_POLL_S)
             # Nothing above looks for the dialog: only a scan notes it. One
             # after the settle window, so a crash is never re-sent into.
-            if (crash := self._scan_crash(mark, attempt + 1)) is not None:
-                return crash
+            su.dismiss_modal_dialogs(verbose=False)
             # Before a re-send, prove the screen REALLY did not move. The test
             # above is coarse on purpose and reads a one-digit change as none;
             # re-sending a BACK that had landed took a HUD counter 0 -> 2 -> 5.
@@ -958,6 +963,10 @@ class SimSession:
             # that OCR contradicted, the gesture still landed -- somewhere
             # else -- so it fails without a re-send.
             small = not changed and self._pixels_changed(before, after, unstable)
+            if not (changed or small) or anchor_ok is False:
+                # Not confirmed: a crash fails it now, never re-sent into.
+                if (crash := self._crashed(mark, attempt + 1)) is not None:
+                    return crash
             if changed or small:
                 log.info("act %s: %s change%s; not re-sending", kind,
                          "small" if small else "screen",
@@ -968,20 +977,40 @@ class SimSession:
                             "anchor": False, "attempts": attempt + 1,
                             "reason": "screen changed but the anchor was not "
                                       "found; not re-sent (it landed)"}
-                return {"ok": True, "confirmed": True, "changed": True,
-                        "change": "small", "anchor": anchor_ok,
-                        "attempts": attempt + 1}
+                return self._landed_then_crashed(
+                    {"ok": True, "confirmed": True, "changed": True,
+                     "change": "small", "anchor": anchor_ok,
+                     "attempts": attempt + 1}, mark)
             last_reason = f"no-change (changed={changed}, anchor={anchor_ok})"
             # The screen did not move, so `after` is still the baseline; keep
             # comparing against the original one.
         return {"ok": False, "confirmed": False, "reason": last_reason}
 
-    def _scan_crash(self, mark: int, attempts: int) -> dict | None:
-        """Look for (and dismiss) a crash dialog now, then :meth:`_crashed`.
-        Only ``dismiss_modal_dialogs`` notes one, so without this scan after
-        the input ``_crashed`` could never fire in a real run."""
+    def _landed_then_crashed(self, r: dict, mark: int) -> dict:
+        """A confirmed act result ``r``, unless the simulator crashed.
+
+        Scans for (and dismisses) a crash dialog first: only
+        ``dismiss_modal_dialogs`` notes one. With no crash ``r`` is returned
+        as it is. After one the app is gone (nothing is loaded any more) and
+        only an anchor read from the screen is evidence the gesture landed
+        before it: a bare frame diff is also what the crash itself does to
+        the screen (the window vanishes, a region grab shows what is behind
+        it). That case fails fast like an unconfirmed gesture. An anchored one
+        stays ok, flagged ``simulator_crashed``, and the caller (``reach``)
+        must not run further gestures against the dead simulator."""
         su.dismiss_modal_dialogs(verbose=False)
-        return self._crashed(mark, attempts)
+        if su.crash_noted(mark, app_only=True) is None:
+            return r
+        if r.get("anchor") is not True:
+            return self._crashed(mark, r["attempts"])
+        self.current = None
+        log.warning("act: anchor confirmed, then the simulator crashed")
+        r["simulator_crashed"] = True
+        # simulator_crashed alone is also set for an OLD dialog the scan at the
+        # start of a gesture dismissed (_with_dismissed), so reach cannot stop
+        # on it; this one is only for a crash that followed this gesture.
+        r["crashed_after_landing"] = True
+        return r
 
     def _crashed(self, mark: int, attempts: int) -> dict | None:
         """A failed act result if the simulator itself crashed (its crash
@@ -1226,6 +1255,15 @@ class SimSession:
                           "change"):
                 if r.get(extra) is not None:
                     done[-1][extra] = r[extra]
+            if r.get("ok") and r.get("crashed_after_landing"):
+                # An anchored gesture landed and the simulator then died: the
+                # step is ok, but the recipe's screen is gone. Running on
+                # would relaunch a bare simulator and "confirm" taps there.
+                return {"ok": False, "screen": screen, "anchor": None,
+                        "steps": done,
+                        "error": f"step {i + 1} of {len(steps)} ({kind}) landed, "
+                                 f"then the simulator crashed; the screen the "
+                                 f"recipe was heading for is gone"}
             if not r.get("ok"):
                 return {"ok": False, "screen": screen, "anchor": None,
                         "steps": done,
