@@ -68,7 +68,9 @@ Switch on `ciqkit` under **Accessibility** and **Screen & System Audio Recording
 ciqkit mac-app status     # both "allowed"
 ```
 
-The broker runs through the app from then on; `ciqkit mac-app uninstall` undoes it.
+The broker runs through the app from then on. `ciqkit mac-app uninstall` undoes it:
+it removes the app, clears ciqkit's two entries in the privacy settings and deletes
+the signing certificate (below), so nothing that could carry the permission stays.
 
 If `mac-app status` still says NOT allowed with the switch on, the entry belongs
 to an earlier build of the app (an ad-hoc one, or a deleted certificate), and

@@ -30,7 +30,7 @@ import tempfile
 from . import paths
 
 __all__ = ["BUNDLE_ID", "AppError", "app_path", "info", "install", "installed_for_me",
-           "launch", "uninstall"]
+           "forget_identity", "launch", "uninstall"]
 
 BUNDLE_ID = "io.github.johanneshoh.ciqkit"
 
@@ -347,11 +347,68 @@ def install(python: str, *, force: bool = False,
     return path, True
 
 
-def uninstall() -> bool:
-    if info() is None:
-        return False
-    shutil.rmtree(app_path())
-    return True
+#: The privacy services ciqkit.app is granted; what `tccutil reset` is asked to clear.
+TCC_SERVICES = ("Accessibility", "ScreenCapture")
+
+
+def forget_identity() -> bool:
+    """Delete the signing keychain and its password. True if there was one.
+
+    Only the files ciqkit put there, then the folder if that left it empty:
+    CIQKIT_SIGNING_DIR can point anywhere.
+    """
+    d, kc = _signing_dir(), _keychain()
+    found = False
+    if os.path.lexists(kc):
+        found = True
+        if sys.platform == "darwin":
+            # Also takes it off the search list, should a killed install have
+            # left it there. Best effort: the unlink below is what counts.
+            try:
+                _run(["security", "delete-keychain", kc])
+            except AppError:
+                pass
+        if os.path.lexists(kc):
+            os.unlink(kc)
+    pw = os.path.join(d, "password")
+    if os.path.lexists(pw):
+        found = True
+        os.unlink(pw)
+    try:
+        for name in os.listdir(d):
+            if name.startswith(".new-"):     # a killed _create_identity's key files
+                shutil.rmtree(os.path.join(d, name), ignore_errors=True)
+        os.rmdir(d)
+    except OSError:
+        pass
+    return found
+
+
+def uninstall(warn=lambda msg: None) -> bool:
+    """Remove the app, macOS' grant to it and the signing identity.
+
+    All three, because the grant is keyed on the certificate, not on the app:
+    with only the app gone, anything running as the user could sign another
+    program with the key left behind and inherit Accessibility and Screen
+    Recording without a prompt, on a Mac whose owner thinks ciqkit's
+    permission is gone. The identity goes even when there is no app (one
+    removed by hand, or by an earlier ciqkit that left the key).
+    """
+    removed = False
+    if info() is not None:
+        # While the app is still there: tccutil looks the bundle id up.
+        for service in TCC_SERVICES:
+            try:
+                r = _run(["tccutil", "reset", service, BUNDLE_ID])
+                failed = (r.stderr or r.stdout).strip() if r.returncode else ""
+            except AppError as exc:
+                failed = str(exc)
+            if failed:
+                warn(f"could not clear ciqkit's {service} entry ({failed}); switch it "
+                     f"off in System Settings > Privacy & Security")
+        shutil.rmtree(app_path())
+        removed = True
+    return forget_identity() or removed
 
 
 def launch(env: dict, log_path: str) -> None:

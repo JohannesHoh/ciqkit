@@ -620,6 +620,11 @@ release, not by review:
 
 ### Security
 
+* macOS: `ciqkit mac-app uninstall` now also clears ciqkit's entries in the privacy
+  settings and deletes the signing certificate. It used to remove only the app,
+  and macOS keys the permission on the certificate: the key left behind could
+  sign another program into Accessibility and Screen Recording without a prompt.
+  It cleans up after an app that is already gone, too.
 * The broker's control socket lives in a private per-user `0700` directory whose
   ownership and mode are verified before use, and the socket itself is created
   `0600`. It is a command channel — see [SECURITY.md](SECURITY.md).

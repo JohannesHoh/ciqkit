@@ -116,6 +116,47 @@ def test_a_foreign_app_is_never_replaced_or_removed(monkeypatch):
     assert os.path.isdir(macapp.app_path())
 
 
+
+def test_uninstall_takes_the_grant_and_the_signing_key_with_it(monkeypatch, tmp_path):
+    """The grant is keyed on the certificate: a key left behind could sign
+    another program into ciqkit's permissions after the app is gone."""
+    sign = tmp_path / "signing"
+    (sign / ".new-x").mkdir(parents=True)
+    (sign / ".new-x" / "key.pem").write_bytes(b"k")
+    (sign / "ciqkit-signing.keychain-db").write_bytes(b"kc")
+    (sign / "password").write_bytes(b"pw")
+    monkeypatch.setenv("CIQKIT_SIGNING_DIR", str(sign))
+    os.makedirs(os.path.join(macapp.app_path(), "Contents"))
+    monkeypatch.setattr(macapp, "info", lambda: {"CFBundleIdentifier": macapp.BUNDLE_ID})
+    ran, warned = [], []
+
+    def run(argv, **kw):
+        # The app must still be there when tccutil looks the bundle id up.
+        ran.append((argv, os.path.isdir(macapp.app_path())))
+        rc = 1 if argv[:3] == ["tccutil", "reset", "ScreenCapture"] else 0
+        return subprocess.CompletedProcess(argv, rc, "", "nope" if rc else "")
+    monkeypatch.setattr(macapp, "_run", run)
+
+    assert macapp.uninstall(warn=warned.append) is True
+    assert [a for a, there in ran if a[0] == "tccutil" and there] == [
+        ["tccutil", "reset", s, macapp.BUNDLE_ID] for s in ("Accessibility", "ScreenCapture")]
+    assert not os.path.exists(macapp.app_path()) and not sign.exists()
+    assert len(warned) == 1 and "ScreenCapture" in warned[0] and "nope" in warned[0]
+
+
+def test_uninstall_removes_a_key_whose_app_is_already_gone(monkeypatch, tmp_path):
+    sign = tmp_path / "signing"
+    sign.mkdir()
+    (sign / "password").write_bytes(b"pw")
+    (sign / "mine.txt").write_bytes(b"not ciqkit's")
+    monkeypatch.setenv("CIQKIT_SIGNING_DIR", str(sign))
+    monkeypatch.setattr(macapp, "_run", lambda argv, **kw: pytest.fail(f"ran {argv}"))
+    assert macapp.uninstall() is True
+    # Only ciqkit's files: CIQKIT_SIGNING_DIR can point anywhere.
+    assert os.listdir(sign) == ["mine.txt"]
+    assert macapp.uninstall() is False
+
+
 def test_off_macos_there_is_no_app(monkeypatch):
     monkeypatch.setattr(macapp.sys, "platform", "linux")
     assert macapp.info() is None and not macapp.installed_for_me()

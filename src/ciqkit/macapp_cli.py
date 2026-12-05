@@ -42,7 +42,8 @@ def main(argv=None) -> int:
     sub.add_parser("request", help="have macOS list ciqkit in its privacy settings")
     sub.add_parser("reset", help="clear ciqkit's entries in the privacy settings and "
                                  "have macOS list it afresh")
-    sub.add_parser("uninstall", help="remove the app")
+    sub.add_parser("uninstall", help="remove the app, its privacy-settings entries and "
+                                     "its signing certificate")
     args = ap.parse_args(argv)
     try:
         if args.cmd == "install":
@@ -58,7 +59,14 @@ def main(argv=None) -> int:
                 print(_NEXT + "\nRun `ciqkit mac-app request` to have it listed there.")
             return 0
         if args.cmd == "uninstall":
-            print("removed" if macapp.uninstall() else "not installed")
+            if macapp.uninstall(warn=lambda m: print(f"mac-app: {m}", file=sys.stderr)):
+                # A broker the app already started keeps the permission until
+                # it exits, and one running someone's job is not ours to stop.
+                print("removed: the app, its entries in the privacy settings and its "
+                      "signing certificate.\nA broker started through the app keeps "
+                      "running until `ciqkit sim shutdown`.")
+            else:
+                print("not installed")
             return 0
         if not macapp.installed_for_me():
             print("ciqkit.app is not installed for this ciqkit; run `ciqkit mac-app install`")
