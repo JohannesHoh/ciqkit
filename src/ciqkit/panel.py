@@ -208,6 +208,9 @@ class View:
     facts: tuple                # broker and simulator uptime
     buttons: tuple              # Items, in the panel's order
     primary: str | None         # the action drawn as the default button
+    parallel: tuple = ()        # JobRows, one per busy lane ("In parallel"); read-only
+    parallel_totals: str = ""   # the totals fact line; "" when there is nothing to say
+    has_parallel: bool = False  # the broker reported lanes: show the section at all
 
 
 _HEADLINES = {"busy": "Busy", "idle": "Idle", "off": "Broker not running",
@@ -271,9 +274,90 @@ def view(st: State) -> View:
         Item("For or until\u2026", "pause:ask"),
         Item("Stop simulator", "stop", enabled=not (h is not None and h.mode == "stop")),
     )
+    lanes = st.broker.get("lanes") if st.broker is not None else None
+    has_par = isinstance(lanes, list)
+    prows = parallel_rows(lanes, st.origins) if has_par else []
+    ptot = parallel_totals(st.broker.get("totals") or {}) if has_par else ""
     return View(kind=k, headline=_HEADLINES[k], detail=detail, jobs=tuple(jobs),
                 facts=tuple(facts), buttons=buttons,
-                primary="resume" if h is not None else None)
+                primary="resume" if h is not None else None,
+                parallel=tuple(prows), parallel_totals=ptot,
+                has_parallel=has_par and bool(prows or ptot))
+
+
+def _lane_what(ln: dict) -> str:
+    proj = os.path.basename(str(ln.get("project") or "").rstrip("/\\"))
+    return " ".join(b for b in (proj, str(ln.get("device") or "")) if b)
+
+
+def parallel_rows(lanes: list, origins: dict) -> list[JobRow]:
+    """One row per busy lane: what, where, how long, how far. Idle slots are
+    folded into one compact line so an empty box does not look like work."""
+    rows = []
+    builds = [ln for ln in lanes if ln.get("kind") == "build"]
+    for ln in lanes:
+        k, state = ln.get("kind"), ln.get("state")
+        if k == "build" or state not in ("running", "held"):
+            continue
+        where = ln.get("where")
+        name = {"simulator": "Simulator", "headless": "Unit tests"}.get(k, str(ln.get("label") or k))
+        bits = [name + (f" @ {where}" if where and where != "local" else "")]
+        if state == "held":
+            bits.append("held")
+        what = _lane_what(ln)
+        if what:
+            bits.append(what)
+        pr = ln.get("progress") or {}
+        if pr.get("total"):
+            bits.append(f"{pr.get('done', 0)}/{pr['total']}")
+        if ln.get("running_s") is not None:
+            bits.append(fmt_dur(ln["running_s"]))
+        mark = {"simulator": "\u25b6", "headless": "\U0001f9ea"}.get(k, "\u2699")
+        rows.append(JobRow(f"{mark} " + " \u00b7 ".join(bits), *_who(ln, origins)))
+    for ln in builds:
+        if ln.get("state") != "running":
+            continue
+        bits = ["Build"] + ([w] if (w := _lane_what(ln)) else [])
+        if ln.get("running_s") is not None:
+            bits.append(fmt_dur(ln["running_s"]))
+        rows.append(JobRow("\u2699 " + " \u00b7 ".join(bits), *_who(ln, origins)))
+    # The "builds waiting" summary lane carries ``queued`` (and is "idle" when
+    # nothing waits): it is not a worker slot, so it never counts toward N of M.
+    slots = [ln for ln in builds if "queued" not in ln
+             and ln.get("state") in ("running", "idle")]
+    busy = sum(1 for ln in slots if ln.get("state") == "running")
+    waiting = sum(int(ln.get("queued") or 0) for ln in builds)
+    if waiting or (busy and busy < len(slots)):
+        bits = [f"{busy} of {len(slots)} busy"] if slots else []
+        if waiting:
+            bits.append(f"{waiting} waiting")
+        rows.append(JobRow("\u2699 Builds \u00b7 " + ", ".join(bits)))
+    return rows
+
+
+def parallel_totals(t: dict) -> str:
+    """The non-zero parts of the broker's running totals, as one line."""
+    parts = []
+    n = int(t.get("jobs_done") or 0)
+    if n:
+        extra = [f"{int(t[k])} {w}" for k, w in (("jobs_failed", "failed"),
+                                                 ("jobs_cancelled", "cancelled"))
+                 if t.get(k)]
+        parts.append(f"Done: {n} job{'' if n == 1 else 's'}"
+                     + (f" ({', '.join(extra)})" if extra else ""))
+    if t.get("build_s_off_lane"):
+        b = f"builds off the simulator {fmt_dur(t['build_s_off_lane'])}"
+        if t.get("overlap_s"):
+            b += f", {fmt_dur(t['overlap_s'])} of it in parallel"
+        parts.append(b)
+    ok, bad, n = (int(t.get(k) or 0) for k in ("headless_passed", "headless_failed",
+                                                "headless_done"))
+    if ok or bad:
+        parts.append("unit tests " + " ".join(
+            x for x in (f"{ok} \u2713" if ok else "", f"{bad} \u2717" if bad else "") if x))
+    elif n:
+        parts.append(f"unit tests {n}")
+    return " \u00b7 ".join(parts)
 
 
 def _who(j: dict, origins: dict) -> tuple[str, tuple | None]:
@@ -759,7 +843,10 @@ class _Poller:
     def _origins(self, broker: dict | None) -> dict:
         """Each live job's submitter, looked up once per pid (a process tree
         does not change under a running pid)."""
-        pids = {j.get("client_pid") for j in _live_jobs(broker or {})} - {None}
+        pids = {j.get("client_pid") for j in _live_jobs(broker or {})}
+        pids |= {ln.get("client_pid") for ln in (broker or {}).get("lanes") or []
+                 if isinstance(ln, dict)}
+        pids -= {None}
         for gone in set(self._origin_cache) - pids:
             del self._origin_cache[gone]
         for pid in pids - set(self._origin_cache):

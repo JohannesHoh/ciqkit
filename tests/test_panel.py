@@ -396,3 +396,66 @@ def test_mac_panel_class_builds():
     pytest.importorskip("AppKit")
     from ciqkit import panel_mac
     assert panel_mac.PanelController.alloc() is not None
+
+
+_LANES = [
+    {"kind": "simulator", "where": "local", "label": "simulator", "state": "running",
+     "client_pid": 5, "running_s": 75, "progress": {"done": 3, "total": 7},
+     "project": "/w/tictactoe", "device": "venu3"},
+    {"kind": "build", "label": "build 1", "state": "running", "client_pid": 6,
+     "running_s": 23, "project": "/w/tictactoe", "device": "venu3"},
+    {"kind": "build", "label": "build 2", "state": "idle"},
+    {"kind": "build", "label": "builds waiting", "queued": 3, "state": "queued"},
+    {"kind": "headless", "where": "wp-peer", "label": "unit tests", "state": "running",
+     "client_pid": 9, "running_s": 40, "project": "/w/tictactoe"},
+]
+_TOTALS = {"jobs_done": 12, "jobs_failed": 1, "build_s_off_lane": 240, "overlap_s": 180,
+           "headless_passed": 5, "headless_failed": 1}
+
+
+def test_view_parallel_rows_and_totals():
+    o = {5: panel.Origin(5, "ciqkit", "Claude session ab", url="http://x")}
+    v = panel.view(_st(broker={"jobs": [], "lanes": _LANES, "totals": _TOTALS}, origins=o))
+    assert v.has_parallel
+    texts = [r.text for r in v.parallel]
+    assert texts[0] == "▶ Simulator · tictactoe venu3 · 3/7 · 1 min"
+    assert "⚙ Build · tictactoe venu3 · 23 s" in texts
+    assert "\U0001f9ea Unit tests @ wp-peer · tictactoe · 40 s" in texts
+    assert "⚙ Builds · 1 of 2 busy, 3 waiting" in texts
+    assert v.parallel[0].link == ("Open session", "open:5")
+    assert v.parallel[1].link is None and "pid 9" in v.parallel[1].who
+    assert v.parallel_totals == (
+        "Done: 12 jobs (1 failed) · builds off the simulator 4 min, 3 min of it in "
+        "parallel · unit tests 5 ✓ 1 ✗")
+
+
+def test_parallel_builds_summary_lane_is_not_a_slot():
+    # The real broker emits the summary lane "idle" when nothing waits.
+    def lanes(*states):
+        return ([{"kind": "build", "label": f"build {i}", "state": s}
+                 for i, s in enumerate(states)]
+                + [{"kind": "build", "label": "builds waiting", "queued": 0,
+                    "state": "idle"}])
+    rows = [r.text for r in panel.parallel_rows(lanes("running", "idle"), {})]
+    assert "⚙ Builds · 1 of 2 busy" in rows
+    rows = [r.text for r in panel.parallel_rows(lanes("running", "running"), {})]
+    assert not any(t.startswith("⚙ Builds") for t in rows)
+
+
+def test_view_parallel_absent_without_lanes_and_zero_totals_skipped():
+    assert not panel.view(_st(broker={"jobs": []})).has_parallel
+    assert not panel.view(_st()).has_parallel
+    assert panel.parallel_totals({"jobs_done": 1, "jobs_failed": 0, "chunks_done": 4}) == \
+        "Done: 1 job"
+    idle = [{"kind": "simulator", "state": "idle"}, {"kind": "build", "state": "idle"}]
+    v = panel.view(_st(broker={"jobs": [], "lanes": idle, "totals": {}}))
+    assert not v.has_parallel and v.parallel == ()
+
+
+def test_poller_collects_lane_pids(monkeypatch):
+    seen = []
+    monkeypatch.setattr(panel, "read_origin", lambda pid: seen.append(pid) or panel.Origin(pid))
+    poller = panel._Poller(auto=False)
+    b = {"jobs": [{"state": "queued", "client_pid": 7}], "lanes": _LANES}
+    assert set(poller._origins(b)) == {5, 6, 7, 9}
+    assert poller._origins({"jobs": []}) == {}

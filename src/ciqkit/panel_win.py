@@ -107,6 +107,9 @@ class TkPanel:
         self.shot.pack(pady=6)
         self.jobs = tk.Label(w, font=("Segoe UI", 10), bg="white", justify="left", anchor="w")
         self.jobs.pack(fill="x", **pad)
+        self.par = tk.Label(w, font=("Segoe UI", 10), bg="white", justify="left", anchor="w",
+                            wraplength=WIDTH_PX - 40)
+        self.par.pack(fill="x", **pad)
         self.facts = tk.Label(w, font=("Segoe UI", 9), fg="#777", bg="white", anchor="w")
         self.facts.pack(fill="x", **pad)
         tk.Frame(w, height=1, bg="#ddd").pack(fill="x", pady=8, **pad)
@@ -165,6 +168,11 @@ class TkPanel:
         self.detail.configure(text=v.detail)
         self.jobs.configure(text="\n".join(
             r.text + (f"\n    {r.who}" if r.who else "") for r in v.jobs))
+        par = ["In parallel"] if v.has_parallel else []
+        par += [r.text + (f"\n    {r.who}" if r.who else "") for r in v.parallel]
+        if v.parallel_totals:
+            par.append(v.parallel_totals)
+        self.par.configure(text="\n".join(par))
         self.facts.configure(text="   ".join(v.facts))
         png, why = self.preview
         if png:

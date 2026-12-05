@@ -152,6 +152,15 @@ class PanelController(NSObject):
         self.jobs = _stack([], True, 6)
         _fix_width(self.jobs)
         self.rows_shown = None
+        self.row_texts = []
+        # "In parallel": read-only lane rows, drawn like the job rows.
+        self.par_head = _label(11, secondary=True)
+        self.par_head.setStringValue_("In parallel")
+        self.par = _stack([], True, 6)
+        _fix_width(self.par)
+        self.par_shown = None
+        self.par_texts = []
+        self.par_totals = _label(11, secondary=True, wrap=True)
         self.facts = _label(11, secondary=True, wrap=True)
 
         sep = AppKit.NSBox.alloc().init()
@@ -195,7 +204,8 @@ class PanelController(NSObject):
         foot = _stack([brand, spacer, hide], False, 8)
         _fix_width(foot)
 
-        self.root = _stack([head, shot_box, self.jobs, self.facts, sep, self.row_resume,
+        self.root = _stack([head, shot_box, self.jobs, self.par_head, self.par, self.par_totals,
+                            self.facts, sep, self.row_resume,
                             pause_cap, row_a, row_b, row_c, foot], True, 10)
         self.root.setEdgeInsets_((INSET, INSET, 10, INSET))
         self.root.setCustomSpacing_afterView_(16, self.facts)
@@ -271,6 +281,18 @@ class PanelController(NSObject):
             self._fill_jobs(v.jobs)
             self.rows_shown = v.jobs
         self.jobs.setHidden_(not v.jobs)
+        pshape = tuple((r.who, r.link) for r in v.parallel)
+        if pshape != self.par_shown:
+            self._fill_jobs(v.parallel, self.par, "par_texts")
+            self.par_shown = pshape
+        else:
+            for label, r in zip(self.par_texts, v.parallel, strict=True):
+                if label.stringValue() != r.text:
+                    label.setStringValue_(r.text)
+        self.par_head.setHidden_(not v.has_parallel)
+        self.par.setHidden_(not v.parallel)
+        self.par_totals.setStringValue_(v.parallel_totals)
+        self.par_totals.setHidden_(not v.parallel_totals)
         self.facts.setStringValue_("   ".join(v.facts))
         png, why = self.preview
         if png is not self.preview_shown:
@@ -289,16 +311,20 @@ class PanelController(NSObject):
         self.pop.setContentSize_(self.root.fittingSize())
 
     @objc.python_method
-    def _fill_jobs(self, rows):
-        # Rebuilt only when a row changes: replacing a button under the pointer
-        # would swallow the click that was on its way to it.
-        for old in list(self.jobs.arrangedSubviews()):
-            self.jobs.removeArrangedSubview_(old)
+    def _fill_jobs(self, rows, stack=None, texts_attr="row_texts"):
+        # Rebuilt only when the rows' shape changes: replacing a button under the
+        # pointer swallows the click that was on its way to it.
+        stack = self.jobs if stack is None else stack
+        texts = []
+        setattr(self, texts_attr, texts)
+        for old in list(stack.arrangedSubviews()):
+            stack.removeArrangedSubview_(old)
             old.removeFromSuperview()
         for r in rows:
             text = _label(13)
             text.setStringValue_(r.text)
             text.setLineBreakMode_(AppKit.NSLineBreakByTruncatingTail)
+            texts.append(text)
             lines = [text]
             if r.who:
                 who = _label(11, secondary=True)
@@ -321,7 +347,7 @@ class PanelController(NSObject):
             row = _stack(parts, False, 8)
             row.setAlignment_(AppKit.NSLayoutAttributeCenterY)
             _fix_width(row)
-            self.jobs.addArrangedSubview_(row)
+            stack.addArrangedSubview_(row)
 
     # ── actions ────────────────────────────────────────────────────────────
     def toggle_(self, sender):
