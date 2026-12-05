@@ -136,12 +136,14 @@ PEEK_WAIT_S = 4.0
 # viewer that samples PEEK every few seconds can still go back to the ones in
 # between. Oldest out past either cap; never written to disk (the broker
 # idle-exits, and a viewer keeps its own copy).
-HISTORY_MAX_FRAMES = 60
-HISTORY_MAX_BYTES = 30 * 1024 * 1024
-# At most one frame per this many seconds goes in (a recording captures ~4.6
-# per second and a marker wait polls; each would otherwise push out the
-# screens worth going back to). The frame a chunk ends on always goes in.
-HISTORY_MIN_GAP_S = 1.0
+# Every capture of a job goes in (owner, 2026-12-05: keep every frame): at a
+# recording's ~4.6 per second, 400 frames are about 90 s, so a viewer that
+# collects every ~10 s misses none.
+HISTORY_MAX_FRAMES = 400
+HISTORY_MAX_BYTES = 150 * 1024 * 1024
+# Captures waiting for the encoder. Past this the newest is skipped rather
+# than the capture thread waiting (a job never slows down for a viewer).
+HISTORY_QUEUE_MAX = 64
 # Most frames one PEEK_HISTORY reply carries (a caller pages with `since`).
 HISTORY_MAX_REPLY = 30
 HISTORY_LABEL_MAX = 80
@@ -1381,21 +1383,21 @@ class Broker:
         Runs on the chunk's worker thread, so it only decides and hands off;
         the hash and the PNG encode run on the encoder thread. Only frames
         of a job's chunk go in (not passive PEEK grabs, which a viewer
-        records itself), at most one per HISTORY_MIN_GAP_S unless ``force``
-        (the frame a chunk ended on, :meth:`_timed_chunk`). Never raises."""
+        records itself): every one, each at most once (``force`` is the frame
+        a chunk ended on, :meth:`_timed_chunk`, which may repeat the last
+        capture's time). Never raises."""
         try:
             job_id = self._timing_job
             if job_id is None or img is None:
                 return
             with self._history_lock:
                 last = self._history_last_offer
-                if captured_at <= last or (
-                        not force and captured_at - last < HISTORY_MIN_GAP_S):
+                if captured_at <= last:
                     return
                 self._history_last_offer = captured_at
                 q = self._history_q
                 if q is None:
-                    q = self._history_q = queue.Queue(maxsize=4)
+                    q = self._history_q = queue.Queue(maxsize=HISTORY_QUEUE_MAX)
                     threading.Thread(target=self._history_encoder, args=(q,),
                                      name="peek-history", daemon=True).start()
             job = self.jobs.get(job_id)

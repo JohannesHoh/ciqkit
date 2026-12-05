@@ -89,18 +89,18 @@ def test_bad_arguments_are_bad_requests(broker, req):
     assert r["ok"] is False and r["code"] == proto.E_BAD_REQUEST, r
 
 
-def test_offers_outside_a_job_and_inside_the_gap_are_dropped(broker):
+def test_every_job_frame_is_offered_once_and_none_outside_a_job(broker):
     added = []
     broker._history_add = lambda *a: added.append(a)
     broker._history_offer(_img(1), 10.0)              # no chunk in flight
     broker._timing_job = "j1"
     broker._history_offer(_img(1), 10.0)
-    broker._history_offer(_img(2), 10.3)              # inside the 1 s gap
-    broker._history_offer(_img(3), 10.6, force=True)  # the frame a chunk ends on
-    broker._history_offer(_img(3), 10.6, force=True)  # already offered
-    _wait_for(lambda: len(added) == 2, what="encoder")
+    broker._history_offer(_img(2), 10.2)              # 0.2 s later: still kept
+    broker._history_offer(_img(3), 10.4)
+    broker._history_offer(_img(3), 10.4, force=True)  # the chunk's end, already offered
+    _wait_for(lambda: len(added) == 3, what="encoder")
     time.sleep(0.05)
-    assert [a[1] for a in added] == [10.0, 10.6]
+    assert [a[1] for a in added] == [10.0, 10.2, 10.4]
 
 
 class FrameSession(PeekSession):
@@ -130,10 +130,10 @@ def test_a_jobs_captures_reach_the_ring_with_its_id_and_label():
                   chunks=[Chunk(ChunkKind.ACT, {}, expected_s=0.5, max_s=5)])
         assert b.handle({"op": Op.SUBMIT, "job": job.to_dict()})["ok"]
         assert _wait_done(b, job.id).state == JobState.DONE
-        # The first capture (gap) and the frame the chunk ended on.
-        _wait_for(lambda: len(b._history) == 2, what="ring")
+        # Every capture, in order; the chunk's end repeats the last one and is not kept twice.
+        _wait_for(lambda: len(b._history) == 3, what="ring")
         frames = _hist(b)["frames"]
-        assert [_pixel(f)[0] for f in frames] == [1, 3]
+        assert [_pixel(f)[0] for f in frames] == [1, 2, 3]
         assert {f["job"] for f in frames} == {job.id}
         assert frames[0]["label"] == job.label[:80]
     finally:

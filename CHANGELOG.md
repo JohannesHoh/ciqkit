@@ -40,8 +40,8 @@ has, install from a clone (`pip install -e ".[sim]"`).
   the reply gains `broker_uptime_s`, and `ciqkit sim status --json` prints it raw.
 * `ciqkit sim peek-history --since EPOCH_S --out-dir DIR [--crop display|watch]
   [--max N]`: the screens a running broker's jobs captured since a time, from an
-  in-memory ring (60 frames / 30 MB; at most one per second plus the frame each
-  chunk ends on; identical neighbours skipped), so a viewer that peeks every few
+  in-memory ring (every capture of a job, 400 frames / 150 MB; identical
+  neighbours skipped), so a viewer that peeks every few
   seconds can go back to the screens in between. Writes `DIR/<n>.png`, prints one
   JSON line `{ok, frames: [{file, captured_at, job, label, crop}]}`. Never starts a
   broker or a simulator: with none running, or one from before the op, the list is

@@ -596,9 +596,11 @@ test run passed through in between; pass the last `captured_at` back as `--since
 to page on (`--max`, 1-30, default 30).
 
 * The broker keeps the frames its jobs' own captures produce (taps, waits,
-  shots, recordings), not passive peek grabs, in memory only: at most 60
-  frames and 30 MB, oldest out; at most one per second, plus the frame each
-  chunk ends on; a frame identical to the one before is skipped. Nothing is
+  shots, recordings), not passive peek grabs, in memory only: every capture,
+  at most 400 frames and 150 MB, oldest out (about 90 s of a recording at
+  ~4.6 frames a second); a frame identical to the one before is skipped. A
+  capture the encoder is too far behind for (64 waiting) is skipped rather
+  than slowing the job. Nothing is
   written to disk, and the ring goes when the broker idle-exits.
 * `job` is the job id, `label` the job's label (or its app id), at most 80
   characters. `--crop watch` is Garmin's device artwork, as for `peek`.
