@@ -857,7 +857,8 @@ class SimSession:
             confirm: bool = True, anchor=None, retries: int = 2,
             settle_s: float | None = None, button: str | None = None,
             hold: bool | None = None, state: str | None = None,
-            swipe: dict | None = None, path: str | None = None) -> dict:
+            swipe: dict | None = None, path: str | None = None,
+            repeat: int = 1, gap_s: float = 0.15) -> dict:
         """One verified gesture. kind: tap|hold|swipe|key|button, or the ops
         ``close_aux`` (close the simulator's auxiliary windows), ``phone``
         (``state``: connected|disconnected -- the simulated phone link) and
@@ -927,7 +928,8 @@ class SimSession:
                          if kind in ("key", "button") else "", settle_s,
                          attempt + 1, retries + 1)
             if kind == "button":
-                self._do_input(kind, x, y, direction, button, delay, hold=hold)
+                self._do_input(kind, x, y, direction, button, delay, hold=hold,
+                               repeat=repeat, gap_s=gap_s)
             else:
                 self._do_input(kind, x, y, direction, key, delay, swipe=swipe)
             if not confirm:
@@ -1089,7 +1091,7 @@ class SimSession:
         raise SimError(f"device {dev!r} has no button {button!r}; available: "
                        f"{', '.join(sorted({k['id'] for k in keys}))}")
 
-    def _press_button(self, button, hold, delay):
+    def _press_button(self, button, hold, delay, repeat=1, gap_s=0.15):
         key = self._resolve_button(button)
         img = self._capture()
         scale = self._art_scale_hint()
@@ -1111,7 +1113,8 @@ class SimSession:
                            f"{W}x{H} capture); make the simulator window taller")
         held = key["hold"] if hold is None else bool(hold)
         su.pm_press_point(self._canvas, x, y,
-                          hold_s=self.HOLD_S if held else 0.0, delay=delay)
+                          hold_s=self.HOLD_S if held else 0.0, delay=delay,
+                          repeat=1 if held else repeat, gap_s=gap_s)
 
     def _art_scale_hint(self):
         """Capture pixels per device-image pixel, as a hint for aiming at the
@@ -1164,7 +1167,8 @@ class SimSession:
         # repr doubles every backslash, and the reader copies this path.
         return od
 
-    def _do_input(self, kind, x, y, direction, key, delay, hold=None, swipe=None):
+    def _do_input(self, kind, x, y, direction, key, delay, hold=None, swipe=None,
+                  repeat=1, gap_s=0.15):
         """Aim one gesture at the watch DISPLAY, in display fractions.
 
         Fractions, via pm_click_frac / pm_swipe_frac, because pixels here meant
@@ -1194,7 +1198,7 @@ class SimSession:
             # It is centred on the display, so up/down have room either way.
             su.pm_swipe_frac(c, direction=direction, span=0.84, delay=delay)
         elif kind == "button":
-            self._press_button(key, hold, delay)
+            self._press_button(key, hold, delay, repeat=repeat, gap_s=gap_s)
         elif kind == "key":
             routed = self.BUTTON_ROUTED_KEYS.get(str(key).lower())
             if (su.IS_MAC and routed
@@ -1244,7 +1248,9 @@ class SimSession:
                          anchor=step.get("anchor"),
                          retries=_step_retries(step),
                          swipe=swipe_spec(step) if kind == "swipe" else None,
-                         path=step.get("path"))
+                         path=step.get("path"),
+                         **({"repeat": step["repeat"]} if "repeat" in step else {}),
+                         **({"gap_s": step["gap_s"]} if "gap_s" in step else {}))
             # Gesture results used to be discarded, so a nav whose every tap
             # missed still reported that it had arrived. A step that could not
             # be confirmed stops the recipe: every gesture after it would be

@@ -192,8 +192,9 @@ def _win_session(monkeypatch, path, cap, tmp_path):
                             img, dev, od, scale, path))
     monkeypatch.setattr(SimSession, "_capture", lambda self: cap)
     monkeypatch.setattr(session_mod.su, "pm_press_point",
-                        lambda c, x, y, hold_s=0.0, delay=0: pressed.append(
-                            (round(x), round(y), hold_s)))
+                        lambda c, x, y, hold_s=0.0, delay=0, repeat=1, gap_s=0.15:
+                        pressed.append((round(x), round(y), hold_s)) if repeat == 1
+                        else pressed.append((round(x), round(y), hold_s, repeat, gap_s)))
     return s, pressed
 
 
@@ -202,6 +203,41 @@ def test_windows_session_presses_enter_on_the_art(monkeypatch, win_sim_json, tmp
     s, pressed = _win_session(monkeypatch, path, _win_capture(art), tmp_path)
     s._press_button("enter", None, 0)
     assert pressed == [(272, 170, 0.0)]
+
+
+def test_double_press_is_one_aim_with_repeat(monkeypatch, win_sim_json, tmp_path):
+    path, art = win_sim_json
+    s, pressed = _win_session(monkeypatch, path, _win_capture(art), tmp_path)
+    s._press_button("esc", None, 0, repeat=2, gap_s=0.12)
+    assert len(pressed) == 1 and pressed[0][3:] == (2, 0.12)
+
+
+def test_held_press_never_repeats(monkeypatch, win_sim_json, tmp_path):
+    path, art = win_sim_json
+    s, pressed = _win_session(monkeypatch, path, _win_capture(art), tmp_path)
+    s._press_button("enter", True, 0, repeat=3, gap_s=0.1)
+    assert len(pressed) == 1 and len(pressed[0]) == 3   # repeat=1 for a hold
+
+
+def test_repeat_validation():
+    from ciqkit.sim import protocol as proto
+    assert proto.step_errors({"kind": "button", "id": "esc", "repeat": 2, "gap_s": 0.15}) == []
+    assert proto.step_errors({"kind": "tap", "repeat": 2})
+    assert proto.step_errors({"kind": "button", "id": "esc", "repeat": 9})
+    assert proto.step_errors({"kind": "button", "id": "esc", "gap_s": 5})
+
+
+def test_pm_press_point_repeats_clicks(monkeypatch):
+    from ciqkit.capture import screenshot_utils as su
+    clicks, sleeps = [], []
+    monkeypatch.setattr(su, "IS_MAC", True)
+    monkeypatch.setattr(su, "_prepare_input", lambda c: None)
+    monkeypatch.setattr(su, "_screen_xy", lambda c, x, y: (x, y))
+    monkeypatch.setattr(su, "focus_window", lambda c: None)
+    monkeypatch.setattr(su.pyautogui, "click", lambda x, y: clicks.append((x, y)))
+    monkeypatch.setattr(su.time, "sleep", lambda t: sleeps.append(t))
+    su.pm_press_point(object(), 3, 4, delay=0.5, repeat=2, gap_s=0.12)
+    assert clicks == [(3, 4), (3, 4)] and sleeps == [0.12, 0.5]
 
 
 def test_windows_button_below_the_panel_is_refused(monkeypatch, win_sim_json, tmp_path):
@@ -272,8 +308,9 @@ def _session(monkeypatch, sim_json):
     monkeypatch.setattr(SimSession, "_rebind", lambda self: None)
     monkeypatch.setattr(session_mod.su, "restore_window", lambda h: None)
     monkeypatch.setattr(session_mod.su, "pm_press_point",
-                        lambda c, x, y, hold_s=0.0, delay=0: pressed.append(
-                            (round(x), round(y), hold_s)))
+                        lambda c, x, y, hold_s=0.0, delay=0, repeat=1, gap_s=0.15:
+                        pressed.append((round(x), round(y), hold_s)) if repeat == 1
+                        else pressed.append((round(x), round(y), hold_s, repeat, gap_s)))
     monkeypatch.setattr(session_mod.su, "phys_key",
                         lambda h, k, delay=0: typed.append(k))
     monkeypatch.setattr(session_mod.time, "sleep", lambda s: None)

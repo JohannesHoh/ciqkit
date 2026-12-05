@@ -1643,7 +1643,8 @@ class Broker:
                 tm["load_s"] = time.monotonic() - t1
         if k == ChunkKind.ACT:
             return s.act(**_given(a, "kind", "x", "y", "direction", "key", "confirm",
-                                  "anchor", "retries", "hold", "path"),
+                                  "anchor", "retries", "hold", "path", "repeat",
+                                  "gap_s"),
                          **({"swipe": sw} if a.get("kind") == "swipe"
                             and (sw := proto.swipe_spec(a)) else {}),
                          # `id` canonical, `button` alias: proto.button_id.

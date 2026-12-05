@@ -1862,10 +1862,13 @@ def pm_hold_frac(canvas, fx: float, fy: float, hold_s: float = 1.6, delay=1.5):
     time.sleep(delay)
 
 
-def pm_press_point(canvas, cx, cy, hold_s: float = 0.0, delay=1.5):
+def pm_press_point(canvas, cx, cy, hold_s: float = 0.0, delay=1.5,
+                   repeat: int = 1, gap_s: float = 0.15):
     """Press at the captured-content pixel (cx, cy), optionally held for
     ``hold_s`` seconds. Used for the device art's physical buttons, which sit
-    outside the display and so cannot be addressed by display fractions."""
+    outside the display and so cannot be addressed by display fractions.
+    ``repeat`` > 1 presses that many times ``gap_s`` apart (a double press:
+    one aim, no capture between the presses, so the gap is real)."""
     if not (IS_MAC or IS_WIN):
         raise RuntimeError("button presses need macOS or Windows")
     _prepare_input(canvas)
@@ -1877,7 +1880,10 @@ def pm_press_point(canvas, cx, cy, hold_s: float = 0.0, delay=1.5):
         time.sleep(hold_s)
         pyautogui.mouseUp()
     else:
-        pyautogui.click(sx, sy)
+        for i in range(max(1, int(repeat))):
+            if i:
+                time.sleep(gap_s)
+            pyautogui.click(sx, sy)
     time.sleep(delay)
 
 

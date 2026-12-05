@@ -422,6 +422,14 @@ def step_errors(step, where: str = "step") -> list[str]:
     if kind == "button" and not button_id(step):
         errs.append(f"{where}: kind 'button' needs an id (a key from the device's "
                     f"simulator.json: enter, esc, up, down, menu, ...)")
+    if "repeat" in step or "gap_s" in step:
+        rp, gp = step.get("repeat", 1), step.get("gap_s", 0.15)
+        if kind != "button":
+            errs.append(f"{where}: repeat/gap_s only apply to kind 'button'")
+        if isinstance(rp, bool) or not isinstance(rp, int) or not 1 <= rp <= 5:
+            errs.append(f"{where}: repeat must be an integer 1..5")
+        if isinstance(gp, bool) or not isinstance(gp, (int, float)) or not 0.05 <= gp <= 2:
+            errs.append(f"{where}: gap_s must be a number in [0.05, 2] seconds")
     if kind == "swipe":
         errs.extend(_swipe_errors(step, where))
     if kind == "fit" and not (isinstance(step.get("path"), str) and step.get("path")):
