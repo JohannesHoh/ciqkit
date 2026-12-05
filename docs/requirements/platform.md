@@ -17,11 +17,17 @@ On Windows, ciqkit finds the Connect IQ SDK devices folder at %APPDATA%\Garmin\C
 The public PyPI release of ciqkit matches the current main branch, so users get the latest version.
 - asked: 2026-10-27 (session 851eb1e4)
 
-### R-platform-005 · requested
+### R-platform-005 · shipped
 ciqkit's library code never writes to stdout.
 - asked: 2026-11-21 (session e69f4d35)
+- shipped: a1ac951
 
-### R-platform-006 · requested
+### R-platform-006 · shipped
 ciqkit covers only simulator and SDK tooling and does not use Garmin's private portal endpoints.
 - asked: 2026-11-26 (session 812ce57a)
+- shipped: a5da993
+
+### R-platform-007 · requested
+Release builds are signed with a stable certificate, so each new version installs over the previous one.
+- asked: 2026-11-29 (session c723e3e9)
 

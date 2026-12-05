@@ -33,7 +33,12 @@ The project holds an OpenSSF Best Practices badge from bestpractices.dev, and th
 The project's OpenSSF Best Practices entry marks the interim-repo criterion as met.
 - asked: 2026-11-03 (session 1c3b3fa0)
 
-### R-documentation-008 · requested
+### R-documentation-008 · shipped
 ciqkit makes no claim of affiliation with Garmin and uses Garmin marks only as the Garmin SDK agreement and brand guidelines permit.
 - asked: 2026-11-26 (session 812ce57a)
+- shipped: a5da993
+
+### R-documentation-009 · requested
+The jar notes describe only observed behaviour.
+- asked: 2026-11-28 (session 812ce57a)
 

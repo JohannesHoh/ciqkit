@@ -33,3 +33,29 @@ A malformed broker request gets a 'bad request' reply, and a request longer than
 - asked: 2026-11-20 (session 68532013)
 - shipped: a1ac951
 
+### R-simulator-008 · requested
+While CIQKit is running, the user can take the computer back through a control panel that pauses simulator driving for five minutes, a custom period or an unknown duration, or stops it entirely.
+- asked: 2026-11-30 (session 8659a063)
+
+### R-simulator-009 · shipped
+During a user hold, every action that drives the simulator, including fit-panel capture, is held back, and calling agents and scripts are told it is paused and for how long. They wait through a timed hold and exit with code 75 on an indefinite hold or Stop, which also closes the simulator; an expired hold is ignored and a corrupt hold file counts as indefinite.
+- asked: 2026-11-30 (session 8659a063)
+- shipped: c337c1e, 10ac0f5
+
+### R-simulator-010 · requested
+A Waterplane plugin in its own separate repository shows Garmin simulator activity, including how long the simulator has been running, as an extra tile or icon on Waterplane's main view. CIQKit has no dependency on this plugin.
+- asked: 2026-11-30 (session 8659a063)
+
+### R-simulator-011 · requested
+The Waterplane plugins for the Garmin (CIQKit) and Android simulators show the current simulator screen on the main view, with a manual refresh button and tap to enlarge.
+- asked: 2026-11-30 (session 8659a063)
+
+### R-simulator-012 · requested
+The simulator screen in the Waterplane plugins can optionally refresh automatically every 2 seconds. Auto-refresh is off by default, and the setting warns that it uses mobile traffic and battery.
+- asked: 2026-11-30 (session 8659a063)
+
+### R-simulator-013 · shipped
+When using CIQKit with the Garmin simulator, no error dialog keeps reappearing and needing the user to click OK each time.
+- asked: 2026-11-30 (session 12a76217)
+- shipped: 54d371f
+

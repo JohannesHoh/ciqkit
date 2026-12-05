@@ -7,10 +7,10 @@ What this project is expected to do, as the person asked for it. Format and rule
 
 | area | requested | shipped | superseded / dropped |
 |---|---|---|---|
-| [cli](cli.md) | 2 | 2 | 0 |
-| [documentation](documentation.md) | 4 | 4 | 0 |
+| [cli](cli.md) | 1 | 3 | 0 |
+| [documentation](documentation.md) | 4 | 5 | 0 |
 | [examples](examples.md) | 0 | 1 | 0 |
-| [platform](platform.md) | 6 | 0 | 0 |
+| [platform](platform.md) | 4 | 3 | 0 |
 | [security](security.md) | 4 | 2 | 0 |
-| [simulator](simulator.md) | 4 | 3 | 0 |
-| [testing](testing.md) | 3 | 2 | 0 |
+| [simulator](simulator.md) | 6 | 7 | 0 |
+| [testing](testing.md) | 2 | 3 | 0 |
