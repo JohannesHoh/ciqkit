@@ -501,6 +501,14 @@ with the same controls, for when no terminal is at hand. The broker starts it
 when it starts (`CIQKIT_PANEL=0` turns that off); `ciqkit panel` starts it by
 hand.
 
+* **The strip** (macOS): a small bar that is always on screen, above every
+  window (the simulator's too) and on every Space: the state and one button,
+  **Pause 5 min**, or **Resume** while paused or stopped. It takes a click
+  without bringing anything to the front, so it works mid-job, when the
+  simulator keeps taking the front and the pointer and the menu-bar panel
+  would close before you reach it. Drag it anywhere; it remembers where. **⋯**
+  opens the full panel under it, which then stays open until ⋯ or Esc, even
+  when the simulator comes to the front.
 * **The panel**: a click on the icon (a left click on Windows) opens it below
   the icon (above the tray on Windows): the state in large type with its detail
   (the running job and for how long, or "resumes in 4:05 (at 14:20)"), a live

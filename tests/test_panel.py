@@ -343,7 +343,21 @@ def test_origin_mac_names_the_terminal_app(monkeypatch):
     monkeypatch.setattr(panel, "_run", lambda argv: (
         "{} {}\n".format(*tree[int(argv[-1])]) if argv[0] == "ps" else ""))
     monkeypatch.setattr(panel, "_env_of", lambda p: {})
+    monkeypatch.setattr(panel, "_is_gui_app", lambda p: True)
     assert panel._origin_mac(40) == panel.Origin(40, "", "Terminal", app_pid=20)
+
+
+def test_origin_mac_skips_a_framework_python(monkeypatch):
+    # python.org / Homebrew Python runs from inside Python.app; it is not where
+    # the job came from, and activating it shows nothing
+    tree = {40: (30, "/opt/py/Python.framework/Resources/Python.app/Contents/MacOS/Python"),
+            30: (20, "/bin/zsh"), 20: (10, "login"),
+            10: (1, "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal")}
+    monkeypatch.setattr(panel, "_run", lambda argv: (
+        "{} {}\n".format(*tree[int(argv[-1])]) if argv[0] == "ps" else ""))
+    monkeypatch.setattr(panel, "_env_of", lambda p: {})
+    monkeypatch.setattr(panel, "_is_gui_app", lambda p: p == 10)
+    assert panel._origin_mac(40) == panel.Origin(40, "", "Terminal", app_pid=10)
 
 
 def test_poller_looks_each_submitter_up_once(monkeypatch):
@@ -396,6 +410,21 @@ def test_mac_panel_class_builds():
     pytest.importorskip("AppKit")
     from ciqkit import panel_mac
     assert panel_mac.PanelController.alloc() is not None
+
+
+def test_strip_offers_the_one_button_that_matters():
+    busy = panel.strip(_st(broker={"jobs": [{"state": "running", "label": "shots",
+                                              "running_s": 130}]}))
+    assert busy == panel.Strip("busy", "Busy · shots · 2 min", "Pause 5 min", "pause:300")
+    assert panel.strip(_st(broker={"jobs": []})).text == "Idle"
+    assert panel.strip(_st()).action == "pause:300"      # no broker: a pause still applies
+    held = panel.strip(_st(hold=_timed(245)))
+    assert (held.text, held.button, held.action) == ("Paused · 4:05", "Resume", "resume")
+    assert panel.strip(_st(hold=holdlib.Hold(until=None))).text == "Paused"
+    stop = panel.strip(_st(hold=holdlib.Hold(until=None, mode="stop")))
+    assert (stop.kind, stop.action) == ("stopped", "resume")
+    assert {"pause", "resume"} >= {panel.strip(x).action.partition(":")[0]
+                                   for x in (_st(), _st(hold=_timed()))}
 
 
 _LANES = [

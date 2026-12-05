@@ -373,6 +373,31 @@ def _who(j: dict, origins: dict) -> tuple[str, tuple | None]:
     return " \u00b7 ".join(bits), o.link()
 
 
+@dataclass(frozen=True)
+class Strip:
+    """The always-visible strip (macOS): one line and the one button that matters."""
+    kind: str
+    text: str
+    button: str
+    action: str
+
+
+def strip(st: State) -> Strip:
+    """While paused or stopped the button is Resume; otherwise it is the 5-minute
+    pause, because that is the button a person needs fast: the simulator takes
+    the front and the pointer while it works, and a menu has closed by then."""
+    k = kind(st)
+    h = st.hold
+    if k == "held":
+        left = "" if h.indefinite else f" \u00b7 {fmt_clock(h.resume_in_s(st.now) or 0.0)}"
+        return Strip(k, f"Paused{left}", "Resume", "resume")
+    if k == "stopped":
+        return Strip(k, "Stopped", "Resume", "resume")
+    v = view(st)
+    text = f"Busy \u00b7 {v.detail}" if k == "busy" else _HEADLINES[k]
+    return Strip(k, text, f"Pause {PRESETS[0][0] // 60} min", f"pause:{PRESETS[0][0]}")
+
+
 def fmt_clock(s: float) -> str:
     """A countdown inside the panel, where "resumes in" says what it is: 4:07."""
     s = max(0, int(round(s)))
@@ -546,6 +571,18 @@ def _env_of(pid: int) -> dict:
     return dict(t.split("=", 1) for t in out.split() if "=" in t and t[0].isupper())
 
 
+def _is_gui_app(pid: int) -> bool:
+    """A process macOS runs as an app with a Dock icon (Terminal, iTerm2, VS
+    Code), which can be brought forward; not a helper or an interpreter."""
+    try:
+        import AppKit
+    except ImportError:
+        return True     # no PyObjC: the path test alone
+    app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+    return app is not None and \
+        app.activationPolicy() == AppKit.NSApplicationActivationPolicyRegular
+
+
 def _origin_mac(pid: int) -> Origin:
     chain = []              # (pid, comm) from the submitter up
     p = pid
@@ -573,7 +610,9 @@ def _origin_mac(pid: int) -> Origin:
         return Origin(pid, where, f"Claude session {sid}", url=f"{api.rstrip('/')}/#a={sid}")
     # The app's own process, not a helper bundle inside it (VS Code's terminals
     # hang off "Code Helper.app", which cannot be brought forward).
-    apps = [(p, c) for p, c in chain if ".app/Contents/MacOS/" in c]
+    # Only a real app: python.org's and Homebrew's framework Python runs from
+    # inside a Python.app too, and a script's own interpreter cannot be shown.
+    apps = [(p, c) for p, c in chain if ".app/Contents/MacOS/" in c and _is_gui_app(p)]
     app = next((a for a in apps if a[1].count(".app/") == 1), apps[-1] if apps else None)
     tmux = None
     if env.get("TMUX") and env.get("TMUX_PANE"):
@@ -629,9 +668,14 @@ def open_origin(o: Origin) -> bool:
         if o.app_pid and sys.platform == "darwin":
             import AppKit
             app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(o.app_pid)
-            if app is not None:
-                return bool(app.activateWithOptions_(
-                    AppKit.NSApplicationActivateIgnoringOtherApps))
+            url = app.bundleURL() if app is not None else None
+            if url is not None:
+                # Through LaunchServices, as a Dock click would. NSRunningApplication's
+                # activate is cooperative since macOS 14 and was ignored when the
+                # panel asked: the front stayed with the panel.
+                r = subprocess.run(["open", str(url.path())], timeout=10,
+                                   capture_output=True, check=False)
+                return r.returncode == 0
     except Exception as exc:
         log.warning("could not open where job came from: %s", exc)
     return False

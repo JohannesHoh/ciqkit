@@ -27,6 +27,9 @@ has, install from a clone (`pip install -e ".[sim]"`).
   the watch, the jobs and big Resume / Pause / Stop buttons (native AppKit on macOS,
   tkinter on Windows). Each job names the session or shell that submitted it, with
   Open session (waterplane) or Show terminal.
+  On macOS a small strip stays on screen above every window, with Pause 5 min (Resume
+  while paused) and ⋯ for the full panel: one click mid-job, when the simulator keeps
+  taking the front and the pointer.
 * The user hold: `ciqkit hold 10m | --until HH:MM | --indefinite | --extend 15m |
   --stop`, `ciqkit hold status`, `ciqkit resume`. The broker stops at the next chunk
   boundary and keeps the queue; Stop cancels jobs with `user_stopped` and closes the

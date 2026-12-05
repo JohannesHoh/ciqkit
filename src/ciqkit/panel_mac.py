@@ -34,6 +34,7 @@ WIDTH = 300.0               # content width; the panel adds its insets around it
 INSET = 16.0
 PREVIEW_PT = 180.0
 PREVIEW_EVERY_S = 2.0
+STRIP_W, STRIP_H = 400.0, 44.0
 
 
 def _nsimage(pil_img, points: float):
@@ -101,6 +102,7 @@ class PanelController(NSObject):
         self.buttons = {}
         self._build_status_item()
         self._build_panel()
+        self._build_strip()
         self._start_workers()
         t = AppKit.NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats_(
             1.0, self, "tick:", None, True)
@@ -119,6 +121,96 @@ class PanelController(NSObject):
         b.setTarget_(self)
         b.setAction_("toggle:")
         b.sendActionOn_(AppKit.NSEventMaskLeftMouseUp | AppKit.NSEventMaskRightMouseUp)
+
+    @objc.python_method
+    def _build_strip(self):
+        """The always-visible strip: a small floating panel that stays above every
+        window, the simulator included, on every Space, and takes a click without
+        activating anything. The menu-bar popover is not enough while a job runs:
+        each gesture brings the simulator to the front, which closes the popover,
+        and each grab moves the pointer away, so its buttons are hard to reach."""
+        style = (AppKit.NSWindowStyleMaskTitled | AppKit.NSWindowStyleMaskFullSizeContentView
+                 | AppKit.NSWindowStyleMaskNonactivatingPanel)
+        w = AppKit.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+            ((0, 0), (STRIP_W, STRIP_H)), style, AppKit.NSBackingStoreBuffered, False)
+        w.setTitlebarAppearsTransparent_(True)
+        w.setTitleVisibility_(AppKit.NSWindowTitleHidden)
+        for b in (AppKit.NSWindowCloseButton, AppKit.NSWindowMiniaturizeButton,
+                  AppKit.NSWindowZoomButton):
+            btn = w.standardWindowButton_(b)
+            if btn is not None:     # a non-activating panel may have none
+                btn.setHidden_(True)
+        w.setMovableByWindowBackground_(True)
+        w.setFloatingPanel_(True)
+        w.setHidesOnDeactivate_(False)
+        w.setBecomesKeyOnlyIfNeeded_(True)
+        # Above the simulator and ordinary floating windows; the status-bar level
+        # is what the menu bar itself uses.
+        w.setLevel_(AppKit.NSStatusWindowLevel)
+        w.setCollectionBehavior_(AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
+                                 | AppKit.NSWindowCollectionBehaviorStationary
+                                 | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
+                                 | AppKit.NSWindowCollectionBehaviorIgnoresCycle)
+        fx = AppKit.NSVisualEffectView.alloc().init()
+        fx.setMaterial_(AppKit.NSVisualEffectMaterialHUDWindow)
+        fx.setBlendingMode_(AppKit.NSVisualEffectBlendingModeBehindWindow)
+        fx.setState_(AppKit.NSVisualEffectStateActive)
+        w.setContentView_(fx)
+
+        self.s_dot = AppKit.NSImageView.alloc().init()
+        for anchor in (self.s_dot.widthAnchor(), self.s_dot.heightAnchor()):
+            anchor.constraintEqualToConstant_(22).setActive_(True)
+        self.s_text = _label(13, bold=True)
+        self.s_text.setLineBreakMode_(AppKit.NSLineBreakByTruncatingTail)
+        self.s_text.setContentCompressionResistancePriority_forOrientation_(
+            250, AppKit.NSLayoutConstraintOrientationHorizontal)
+        self.s_main = AppKit.NSButton.buttonWithTitle_target_action_("", self, "act:")
+        self.s_main.setControlSize_(AppKit.NSControlSizeLarge)
+        self.s_main.setContentHuggingPriority_forOrientation_(
+            750, AppKit.NSLayoutConstraintOrientationHorizontal)
+        more = AppKit.NSButton.buttonWithTitle_target_action_("\u22ef", self, "toggle:")
+        more.setBordered_(False)
+        more.setFont_(AppKit.NSFont.systemFontOfSize_(18))
+        more.setToolTip_("Everything: jobs, the watch, every pause and Stop")
+        row = _stack([self.s_dot, self.s_text, self.s_main, more], False, 8)
+        row.setAlignment_(AppKit.NSLayoutAttributeCenterY)
+        row.setEdgeInsets_((6, 10, 6, 6))
+        row.setTranslatesAutoresizingMaskIntoConstraints_(False)
+        fx.addSubview_(row)
+        for a, b in ((row.leadingAnchor(), fx.leadingAnchor()),
+                     (row.trailingAnchor(), fx.trailingAnchor()),
+                     (row.topAnchor(), fx.topAnchor()),
+                     (row.bottomAnchor(), fx.bottomAnchor())):
+            a.constraintEqualToAnchor_(b).setActive_(True)
+        self.strip_win = w
+        self.shown_strip = None
+        # Remembered where the person drags it; first time, top right under the
+        # menu bar, beside the icon.
+        if not w.setFrameUsingName_("ciqkit.strip"):
+            vis = AppKit.NSScreen.mainScreen().visibleFrame()
+            w.setFrameOrigin_((vis.origin.x + vis.size.width - STRIP_W - 12,
+                               vis.origin.y + vis.size.height - STRIP_H - 8))
+        w.setContentSize_((STRIP_W, STRIP_H))     # a saved frame keeps an older size
+        w.setFrameAutosaveName_("ciqkit.strip")
+        w.orderFrontRegardless()
+
+    @objc.python_method
+    def _update_strip(self, st):
+        s = panel.strip(st)
+        fg = (255, 255, 255) if _dark(self.strip_win.contentView()) else (0, 0, 0)
+        if (s.kind, fg) != self.shown_strip:
+            self.s_dot.setImage_(_nsimage(panel.draw_icon(s.kind, 44, fg=fg), 22))
+            self.shown_strip = (s.kind, fg)
+        if self.s_text.stringValue() != s.text:
+            self.s_text.setStringValue_(s.text)
+        # Same button, new title: replacing it would swallow a click on its way.
+        if self.s_main.identifier() != s.action:
+            self.s_main.setTitle_(s.button)
+            self.s_main.setIdentifier_(s.action)
+            self.s_main.setBezelColor_(AppKit.NSColor.controlAccentColor()
+                                       if s.action == "resume" else None)
+        if not self.strip_win.isVisible():
+            self.strip_win.orderFrontRegardless()
 
     @objc.python_method
     def _button(self, action: str, title: str):
@@ -246,6 +338,7 @@ class PanelController(NSObject):
     def tick_(self, _timer):
         st = dataclasses.replace(self.poller.state, now=time.time())
         self._update_bar(st)
+        self._update_strip(st)
         if self.pop.isShown():
             self._update_panel(st)
         held = st.hold is not None
@@ -277,9 +370,16 @@ class PanelController(NSObject):
         self.badge.setImage_(_nsimage(panel.draw_icon(v.kind, 80, fg=fg), 40))
         self.headline.setStringValue_(v.headline)
         self.detail.setStringValue_(v.detail)
-        if v.jobs != self.rows_shown:
+        # The row text ticks every second ("held 37 s"); only a change in who or
+        # in the buttons rebuilds the rows, the rest is set in place.
+        shape = tuple((r.who, r.link) for r in v.jobs)
+        if shape != self.rows_shown:
             self._fill_jobs(v.jobs)
-            self.rows_shown = v.jobs
+            self.rows_shown = shape
+        else:
+            for label, r in zip(self.row_texts, v.jobs, strict=True):
+                if label.stringValue() != r.text:
+                    label.setStringValue_(r.text)
         self.jobs.setHidden_(not v.jobs)
         pshape = tuple((r.who, r.link) for r in v.parallel)
         if pshape != self.par_shown:
@@ -357,9 +457,17 @@ class PanelController(NSObject):
         self.preview = (None, "looking...")
         self.preview_shown = None
         self._update_panel(self.poller.state)
-        AppKit.NSApp.activateIgnoringOtherApps_(True)
         b = self.item.button()
-        self.pop.showRelativeToRect_ofView_preferredEdge_(b.bounds(), b, AppKit.NSMinYEdge)
+        from_strip = sender is not None and sender is not b
+        # From the strip it stays open until ⋯ or Esc: the simulator taking the
+        # front mid-job must not close it, which a transient popover does.
+        self.pop.setBehavior_(AppKit.NSPopoverBehaviorApplicationDefined if from_strip
+                              else AppKit.NSPopoverBehaviorTransient)
+        if not from_strip:
+            AppKit.NSApp.activateIgnoringOtherApps_(True)
+        anchor = sender if from_strip else b
+        self.pop.showRelativeToRect_ofView_preferredEdge_(anchor.bounds(), anchor,
+                                                           AppKit.NSMinYEdge)
 
     def act_(self, sender):
         action = str(sender.identifier())
@@ -370,11 +478,10 @@ class PanelController(NSObject):
             o = self.poller.state.origins.get(int(action[5:]))
             self.pop.performClose_(sender)
             if o is not None:
-                def go():
-                    log.info("%s -> %s", action, o.url or f"app pid {o.app_pid}")
-                    if not panel.open_origin(o):
-                        log.warning("%s: nothing opened", action)
-                threading.Thread(target=go, daemon=True).start()
+                log.info("%s -> %s", action, o.url or f"app pid {o.app_pid}")
+                # On the main thread: activating another app is an AppKit call.
+                if not panel.open_origin(o):
+                    log.warning("%s: nothing opened", action)
             return
         answer = None
         if action == "pause:ask":
