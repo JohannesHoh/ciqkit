@@ -28,10 +28,12 @@ import base64
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import io
 import logging
 import math
 import os
+import queue
 import socket
 import sys
 import threading
@@ -130,6 +132,19 @@ PEEK_MAX_S = 10.0
 # How long a PEEK waits for the scheduler to reach a boundary and grab before
 # it answers with the latest frame it has, marked stale.
 PEEK_WAIT_S = 4.0
+# PEEK_HISTORY: the screens a job's own captures produced, kept in memory so a
+# viewer that samples PEEK every few seconds can still go back to the ones in
+# between. Oldest out past either cap; never written to disk (the broker
+# idle-exits, and a viewer keeps its own copy).
+HISTORY_MAX_FRAMES = 60
+HISTORY_MAX_BYTES = 30 * 1024 * 1024
+# At most one frame per this many seconds goes in (a recording captures ~4.6
+# per second and a marker wait polls; each would otherwise push out the
+# screens worth going back to). The frame a chunk ends on always goes in.
+HISTORY_MIN_GAP_S = 1.0
+# Most frames one PEEK_HISTORY reply carries (a caller pages with `since`).
+HISTORY_MAX_REPLY = 30
+HISTORY_LABEL_MAX = 80
 
 
 # QUIT: how long a caller waits for the scheduler to reach a chunk boundary
@@ -226,6 +241,18 @@ class Broker:
         # flight (then nothing grabs: the session is the chunk's).
         self._peek_cache = None
         self._peek_req = None
+        # PEEK_HISTORY ring (see _history_add): entries {png (raw window grab,
+        # PNG), views {crop: (png, used)}, captured_at, job, label, device,
+        # hash, size}. Its own lock: the encoder thread must never wait on
+        # the scheduler's, nor a viewer's crop hold the scheduler.
+        self._history: list = []
+        self._history_lock = threading.Lock()
+        self._history_last_offer = 0.0     # captured_at of the last frame let in
+        self._history_q = None             # frames waiting for the encoder thread
+        try:
+            self.session.on_frame = self._history_offer
+        except Exception:
+            pass    # S110: a session without the hook keeps no history
         self._chunk_running = False
         self._timing_job: str | None = None   # job whose chunk is in flight
         self._timing: dict = {}         # this chunk's build_s/load_s (_timed_chunk)
@@ -1347,6 +1374,117 @@ class Broker:
                 "device_name": _device_name(entry["raw"]),
                 "running_job": running, "hold": h.to_dict() if h is not None else None}
 
+    # ── PEEK_HISTORY: the screens a job's captures produced ────────────────────
+    def _history_offer(self, img, captured_at: float, force: bool = False) -> None:
+        """The session's hook (``SimSession.on_frame``): a capture it just made.
+
+        Runs on the chunk's worker thread, so it only decides and hands off;
+        the hash and the PNG encode run on the encoder thread. Only frames
+        of a job's chunk go in (not passive PEEK grabs, which a viewer
+        records itself), at most one per HISTORY_MIN_GAP_S unless ``force``
+        (the frame a chunk ended on, :meth:`_timed_chunk`). Never raises."""
+        try:
+            job_id = self._timing_job
+            if job_id is None or img is None:
+                return
+            with self._history_lock:
+                last = self._history_last_offer
+                if captured_at <= last or (
+                        not force and captured_at - last < HISTORY_MIN_GAP_S):
+                    return
+                self._history_last_offer = captured_at
+                q = self._history_q
+                if q is None:
+                    q = self._history_q = queue.Queue(maxsize=4)
+                    threading.Thread(target=self._history_encoder, args=(q,),
+                                     name="peek-history", daemon=True).start()
+            job = self.jobs.get(job_id)
+            label = (job.label or job.app) if job is not None else ""
+            q.put_nowait((img, captured_at, job_id, str(label)[:HISTORY_LABEL_MAX]))
+        except queue.Full:
+            pass    # the encoder is behind: this frame is skipped, not waited for
+        except Exception:
+            log.debug("peek history offer failed", exc_info=True)
+
+    def _history_encoder(self, q) -> None:
+        while True:
+            item = q.get()
+            try:
+                self._history_add(*item)
+            except Exception:
+                log.debug("peek history encode failed", exc_info=True)
+
+    def _history_add(self, img, captured_at: float, job: str, label: str) -> bool:
+        """Append one frame to the ring: skipped when identical to the newest
+        one (or not newer), then trimmed to HISTORY_MAX_FRAMES and
+        HISTORY_MAX_BYTES, oldest out. Kept as the raw window grab in PNG,
+        so each crop is cut on demand like a PEEK view. True when added."""
+        digest = hashlib.blake2b(f"{img.mode}{img.size}".encode() + img.tobytes(),
+                                 digest_size=16).digest()
+        with self._history_lock:
+            if self._history and self._history[-1]["hash"] == digest:
+                return False
+        buf = io.BytesIO()
+        img.save(buf, format="PNG", compress_level=1)
+        png = buf.getvalue()
+        entry = {"png": png, "views": {}, "captured_at": float(captured_at), "job": job,
+                 "label": label, "device": _device_name(img), "hash": digest,
+                 "size": len(png)}
+        with self._history_lock:
+            ring = self._history
+            if ring and (ring[-1]["hash"] == digest
+                         or captured_at <= ring[-1]["captured_at"]):
+                return False
+            ring.append(entry)
+            self._history_trim_locked()
+        return True
+
+    def _history_trim_locked(self) -> None:
+        ring = self._history
+        total = sum(e["size"] for e in ring)
+        while ring and (len(ring) > HISTORY_MAX_FRAMES or total > HISTORY_MAX_BYTES):
+            total -= ring.pop(0)["size"]
+
+    def _history_view(self, entry, crop: str):
+        """``(PNG bytes, crop used)`` of a ring entry, cut once per crop."""
+        with self._history_lock:
+            hit = entry["views"].get(crop)
+        if hit is not None:
+            return hit
+        from PIL import Image
+        img = Image.open(io.BytesIO(entry["png"]))
+        img.load()
+        if entry.get("device"):
+            img.info["ciq_device_name"] = entry["device"]
+        view, used = self.session.peek_view(img, crop)
+        hit = (_png(view), used)
+        with self._history_lock:
+            if crop not in entry["views"]:
+                entry["views"][crop] = hit
+                entry["size"] += len(hit[0])
+                if any(e is entry for e in self._history):
+                    self._history_trim_locked()
+        return hit
+
+    def _peek_history(self, since: float, crop: str = "display",
+                      max_n: int = HISTORY_MAX_REPLY) -> dict:
+        """PEEK_HISTORY: ring frames captured strictly after ``since``, oldest
+        first, at most ``max_n``. Reads memory only: never focuses, clicks or
+        launches, so it is answered during a user hold and during a chunk."""
+        with self._history_lock:
+            picked = [e for e in self._history if e["captured_at"] > since][:max_n]
+        frames = []
+        for e in picked:
+            try:
+                png, used = self._history_view(e, crop)
+            except Exception:
+                log.exception("cropping a peek history frame failed")
+                continue
+            frames.append({"png_b64": base64.b64encode(png).decode("ascii"),
+                           "captured_at": e["captured_at"], "job": e["job"],
+                           "label": e["label"], "crop": used})
+        return {"ok": True, "frames": frames}
+
     def _timed_chunk(self, job: Job, chunk: Chunk):
         """_run_chunk plus one grep-friendly INFO line of timing per chunk.
 
@@ -1372,6 +1510,11 @@ class Broker:
             self._run_chunk(job, chunk)
         finally:
             secs = time.monotonic() - t0
+            # The screen the chunk ended on goes into the history even inside
+            # the gap: it is the one a viewer most wants to go back to.
+            lf = getattr(self.session, "last_frame", None)
+            if lf:
+                self._history_offer(lf[0], lf[1], force=True)
             try:
                 with self.cond:
                     self._tick_lanes_locked()
@@ -2210,6 +2353,19 @@ class Broker:
             if crop not in proto.PEEK_CROPS:
                 return _bad(f"peek crop must be one of {', '.join(proto.PEEK_CROPS)}")
             return self._peek(crop)
+        if op == Op.PEEK_HISTORY:
+            crop = req.get("crop", "display")
+            if crop not in proto.PEEK_CROPS:
+                return _bad(f"peek_history crop must be one of {', '.join(proto.PEEK_CROPS)}")
+            since = req.get("since", 0.0)
+            if isinstance(since, bool) or not isinstance(since, (int, float)) \
+                    or not math.isfinite(since):
+                return _bad("peek_history since must be a number (epoch seconds)")
+            max_n = req.get("max", HISTORY_MAX_REPLY)
+            if isinstance(max_n, bool) or not isinstance(max_n, int) \
+                    or not 1 <= max_n <= HISTORY_MAX_REPLY:
+                return _bad(f"peek_history max must be an integer 1..{HISTORY_MAX_REPLY}")
+            return self._peek_history(float(since), crop, max_n)
         if op == Op.PREFLIGHT:
             # Answered here and not by the caller: macOS decides per responsible
             # process, and that is the broker's, not the asking terminal's.

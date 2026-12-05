@@ -38,6 +38,14 @@ has, install from a clone (`pip install -e ".[sim]"`).
   broker or a simulator), served from a 1.5 s frame cache and never interrupting a
   running chunk. Job briefs in `status` gain `created`, `started` and `running_s`,
   the reply gains `broker_uptime_s`, and `ciqkit sim status --json` prints it raw.
+* `ciqkit sim peek-history --since EPOCH_S --out-dir DIR [--crop display|watch]
+  [--max N]`: the screens a running broker's jobs captured since a time, from an
+  in-memory ring (60 frames / 30 MB; at most one per second plus the frame each
+  chunk ends on; identical neighbours skipped), so a viewer that peeks every few
+  seconds can go back to the screens in between. Writes `DIR/<n>.png`, prints one
+  JSON line `{ok, frames: [{file, captured_at, job, label, crop}]}`. Never starts a
+  broker or a simulator: with none running, or one from before the op, the list is
+  empty. Protocol op `peek_history`.
 * `ciqkit sim quit [--force]` closes the simulator app. While jobs are live
   outside a user hold it is refused with exit 75 (code `in_use`), naming the
   running job's label, owner and pid; `--force` cancels them (code `sim_quit`).

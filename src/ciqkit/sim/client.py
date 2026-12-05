@@ -295,6 +295,23 @@ class Client:
             req["crop"] = crop
         return self._rpc(req, read_timeout=CHEAP_RPC_TIMEOUT_S + 10.0)
 
+    def peek_history(self, since: float, crop: str = "display",
+                     max_n: int | None = None) -> dict:
+        """PEEK_HISTORY: the job screens the broker kept since ``since``
+        (see Broker._peek_history). A broker from before the op answers
+        "unknown op": that is returned as ``{ok: True, frames: []}``, since
+        such a broker keeps no history. Other error replies are returned as is."""
+        req = {"op": proto.Op.PEEK_HISTORY, "since": since}
+        if crop != "display":
+            req["crop"] = crop
+        if max_n is not None:
+            req["max"] = max_n
+        r = self._rpc(req, read_timeout=CHEAP_RPC_TIMEOUT_S + 10.0)
+        if (proto.error_code(r) == proto.E_BAD_REQUEST
+                and "unknown op" in str(r.get("error", ""))):
+            return {"ok": True, "frames": []}
+        return r
+
     def bump(self, job_id: str, priority: int = Priority.URGENT) -> dict:
         return _check(self._rpc({"op": proto.Op.BUMP, "job_id": job_id,
                                  "priority": priority}))
@@ -727,6 +744,24 @@ def build_parser(prog="ciqkit sim"):
                          "Contains Garmin's device artwork: for a viewer, do not "
                          "commit or redistribute it")
     sp = sub.add_parser(
+        "peek-history",
+        help="save the watch screens a running broker kept from its jobs' own "
+             "captures since a time (memory only, newest 60); never starts a "
+             "broker or a simulator: with none running the list is empty")
+    sp.add_argument("--since", type=float, required=True, metavar="EPOCH_S",
+                    help="only frames captured strictly after this (epoch seconds; "
+                         "pass the last frame's captured_at to page on)")
+    sp.add_argument("--out-dir", required=True, metavar="DIR",
+                    help="existing directory; frames are written as <n>.png")
+    sp.add_argument("--crop", choices=list(proto.PEEK_CROPS), default="display",
+                    help="display (default) or the whole watch head (Garmin's "
+                         "device artwork: for a viewer, do not commit it)")
+    sp.add_argument("--max", type=int, default=None, metavar="N",
+                    help="at most N frames, the oldest first (1-30, default 30)")
+    sp.add_argument("--device", default=None,
+                    help="accepted for symmetry with `peek`; the broker's history "
+                         "spans every device its jobs ran on")
+    sp = sub.add_parser(
         "wait",
         help="re-attach to a running job and wait for its result")
     sp.add_argument("job_id")
@@ -793,6 +828,8 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.cmd == "peek":
         return _peek_cmd(Client(autospawn=False), args)
+    if args.cmd == "peek-history":
+        return _peek_history_cmd(Client(autospawn=False), args)
     if args.cmd == "quit":
         return _quit_cmd(Client(autospawn=False), args)
     c = Client(autospawn=args.cmd not in _READ_ONLY)
@@ -1122,6 +1159,43 @@ def _peek_cmd(c: Client, args) -> int:
     _write_atomic(args.out, base64.b64decode(png_b64))
     r["path"] = os.path.abspath(args.out)
     print(json.dumps(r))
+    return 0
+
+
+def _peek_history_cmd(c: Client, args) -> int:
+    """`sim peek-history --since T --out-dir DIR`: write each kept job frame as
+    ``DIR/<n>.png`` and print one JSON line ``{ok, frames: [{file, captured_at,
+    job, label, crop}]}``. Exit 0, also with no frames; 2 for a bad argument;
+    1 when the broker answered an error.
+
+    Never starts a broker (not even through ciqkit.app, unlike `peek`) and
+    never touches the simulator: no broker running means nothing was kept,
+    so the list is empty."""
+    out_dir = args.out_dir
+    if not os.path.isdir(out_dir):
+        print(json.dumps({"ok": False, "error": f"--out-dir is not an existing "
+                                                f"directory: {out_dir}"}))
+        return 2
+    if args.max is not None and not 1 <= args.max <= 30:
+        print(json.dumps({"ok": False, "error": "--max must be 1..30"}))
+        return 2
+    try:
+        r = c.peek_history(args.since, args.crop, args.max)
+    except BrokerNotRunning:
+        r = {"ok": True, "frames": []}
+    if not r.get("ok"):
+        r.pop("frames", None)
+        print(json.dumps(r))
+        return 1
+    import base64
+    frames = []
+    for n, f in enumerate(r.get("frames") or []):
+        path = os.path.abspath(os.path.join(out_dir, f"{n}.png"))
+        _write_atomic(path, base64.b64decode(f["png_b64"]))
+        frames.append({"file": path, "captured_at": f.get("captured_at"),
+                       "job": f.get("job", ""), "label": f.get("label", ""),
+                       "crop": f.get("crop", args.crop)})
+    print(json.dumps({"ok": True, "frames": frames}))
     return 0
 
 

@@ -594,6 +594,17 @@ class Op:
     # capture is not device art; a broker from before it omits the field).
     # See Broker._peek.
     PEEK = "peek"
+    # The screens a job's own captures produced since `since`, from an
+    # in-memory ring on the broker (60 frames / 30 MB, oldest out; at most one
+    # per second plus the frame each chunk ends on; identical neighbours
+    # skipped; passive PEEK grabs are not in it). Memory only: never focuses,
+    # clicks or launches, answered during a user hold and during a chunk.
+    # {op, since: epoch s, crop?: one of PEEK_CROPS, max?: 1..30} ->
+    # {ok, frames: [{png_b64, captured_at, job, label, crop}]}, oldest first,
+    # strictly after `since`; page by passing the last captured_at back. A
+    # broker from before it answers "unknown op": read that as no frames.
+    # See Broker._peek_history.
+    PEEK_HISTORY = "peek_history"
 
 
 # What a broker that has been told to stop answers a SUBMIT with. A client that

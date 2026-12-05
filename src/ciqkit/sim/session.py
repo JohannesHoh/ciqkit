@@ -190,6 +190,9 @@ class SimSession:
         # of putting a second grab beside the chunk. One tuple assignment, so a
         # reader on another thread never sees half of it.
         self.last_frame = None
+        # Called as on_frame(img, epoch) after every own capture (the broker's
+        # PEEK_HISTORY ring). On the capturing thread: it must only hand off.
+        self.on_frame = None
         # Restart bookkeeping (see restart): the broker sets restart_job to the
         # running chunk's job id and gives each chunk a fresh restart_log.
         self.restart_job: str | None = None
@@ -237,7 +240,13 @@ class SimSession:
         except su.OccludedError as exc:
             raise SimError(str(exc)) from exc
         su.tag_device(img, self._hwnd)
-        self.last_frame = (img, time.time())
+        self.last_frame = frame = (img, time.time())
+        cb = self.on_frame
+        if cb is not None:
+            try:
+                cb(*frame)
+            except Exception:
+                pass    # S110: history is for a viewer; a capture never fails on it
         return img
 
     def peek_raw(self):
