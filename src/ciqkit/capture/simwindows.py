@@ -166,6 +166,33 @@ def phone_menu_item(state) -> str:
     return PHONE_STATES[key]
 
 
+#: CIQ three-letter language codes -> the English name the menu is likely to use.
+LANGUAGE_NAMES = {
+    "eng": "English", "deu": "German", "spa": "Spanish", "fre": "French",
+    "ita": "Italian", "dut": "Dutch", "por": "Portuguese", "dan": "Danish",
+    "swe": "Swedish", "nob": "Norwegian", "fin": "Finnish", "pol": "Polish",
+    "rus": "Russian", "tur": "Turkish", "jpn": "Japanese", "kor": "Korean",
+}
+
+
+def match_language_item(want: str, names: list) -> str | None:
+    """The menu item for ``want`` (exact name, code, or the code's English name,
+    case-insensitive; a unique substring as a last resort)."""
+    w = want.strip().lower()
+    cands = [w, LANGUAGE_NAMES.get(w, "").lower()]
+    for c in cands:
+        if c:
+            for n in names:
+                if n.strip().lower() == c:
+                    return n
+    for c in cands:
+        if c:
+            hits = [n for n in names if c in n.lower()]
+            if len(hits) == 1:
+                return hits[0]
+    return None
+
+
 def parse_marked_item(text: str) -> str | None:
     """The checked item in ``name FS mark`` lines (mark is a tick), or None."""
     for line in (text or "").splitlines():

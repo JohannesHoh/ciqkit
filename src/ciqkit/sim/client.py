@@ -780,6 +780,13 @@ def build_parser(prog="ciqkit sim"):
     sp.add_argument("--priority", choices=list(jobs.PRIORITIES))
     sp.add_argument("--urgent", action="store_true")
     sp = sub.add_parser(
+        "language", help="set the simulator language (Settings > Language; "
+                         "simulator.ini Language=N is ignored). Re-push the app after")
+    sp.add_argument("value", help="menu item name or CIQ code, e.g. deu, spa, eng")
+    on_hold_opt(sp)
+    sp.add_argument("--priority", choices=list(jobs.PRIORITIES))
+    sp.add_argument("--urgent", action="store_true")
+    sp = sub.add_parser(
         "close-aux", help="close the simulator's auxiliary windows (the "
                           "openWebPage web view, panels) and stray alerts")
     on_hold_opt(sp)
@@ -844,7 +851,7 @@ def main(argv=None):
     if args.cmd == "restore":
         return _restore()
 
-    if args.cmd in ("phone", "close-aux"):
+    if args.cmd in ("phone", "language", "close-aux"):
         try:
             return _sim_op(c, args)
         except BrokerError as e:
@@ -881,6 +888,8 @@ def _sim_op(c: Client, args) -> int:
     """`sim phone` / `sim close-aux`: simulator-level ops, no app involved."""
     if args.cmd == "phone":
         steps = [{"kind": "phone", "state": args.state}]
+    elif args.cmd == "language":
+        steps = [{"kind": "language", "value": args.value}]
     else:
         steps = [{"kind": "close_aux"}]
     args.device = getattr(args, "device", None) or proto.DEFAULT_DEVICE

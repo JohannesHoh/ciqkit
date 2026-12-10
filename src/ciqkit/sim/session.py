@@ -908,6 +908,8 @@ class SimSession:
             return self.close_aux()
         if kind == "phone":
             return self.set_phone(state)
+        if kind == "language":
+            return self.set_language(state)
         if kind == "fit":
             try:
                 return {**self.fit_playback(path), "confirmed": True}
@@ -1083,6 +1085,17 @@ class SimSession:
         if not r["ok"]:
             r["reason"] = (f"menu shows {r.get('state')!r}, wanted "
                            f"{r.get('requested')!r}")
+        return r
+
+    def set_language(self, language) -> dict:
+        """Set Settings > Language (the simulator ignores simulator.ini's
+        Language=N) and verify the menu shows it. The running app keeps the
+        language it started with: push the app (load) again afterwards."""
+        r = su.set_simulator_language(language)
+        r["confirmed"] = True
+        if not r["ok"]:
+            r["reason"] = r.get("error") or (
+                f"menu shows {r.get('state')!r}, wanted {r.get('requested')!r}")
         return r
 
     def _resolve_button(self, button):

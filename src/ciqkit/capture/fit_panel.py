@@ -78,6 +78,76 @@ def set_phone_connection(state) -> dict:
             "changed": before != after, "previous": before}
 
 
+def _language_menu_script(click: str | None) -> str:
+    """AppleScript over Settings > Language: list every item with its tick, or
+    click the item named ``click`` first."""
+    do = f'        click menu item "{click}"\n' if click else ""
+    return (
+        'set FS to (ASCII character 31)\n'
+        'tell application "System Events" to tell (first process whose name is "simulator")\n'
+        '    tell menu 1 of menu bar item "Settings" of menu bar 1 to tell menu item "Language" to tell menu 1\n'
+        f'{do}'
+        '        set out to ""\n'
+        '        repeat with mi in menu items\n'
+        '            set ch to ""\n'
+        '            try\n'
+        '                set ch to value of attribute "AXMenuItemMarkChar" of mi\n'
+        '            end try\n'
+        '            if ch is missing value then set ch to ""\n'
+        '            set out to out & (name of mi) & FS & ch & linefeed\n'
+        '        end repeat\n'
+        '        return out\n'
+        '    end tell\n'
+        'end tell')
+
+
+def read_language_menu(click: str | None = None):
+    """``[(name, ticked)]`` of Settings > Language (macOS), or None if unreadable.
+    With ``click`` the named item is clicked first."""
+    if not _su().IS_MAC:
+        return None
+    try:
+        r = _su().subprocess.run(["osascript", "-e", _language_menu_script(click)],
+                                 capture_output=True, text=True, timeout=10)
+    except Exception:
+        return None
+    items = []
+    for line in (r.stdout or "").splitlines():
+        name, _, mark = line.partition(_sw.FS)
+        if name.strip():
+            items.append((name.strip(), bool(mark.strip()) and mark.strip() != "missing value"))
+    return items or None
+
+
+def set_simulator_language(language) -> dict:
+    """Set the simulator's language through Settings > Language (macOS) and read
+    the menu back. ``language`` is an item name ("German") or a three-letter
+    CIQ code (eng/deu/spa/...), matched case-insensitively against the item
+    names. The ``Language=N`` key in simulator.ini is NOT honoured by the
+    simulator (measured 2026-12-10, SDK 9.1.0): this menu is the only switch.
+    Returns {ok, requested, state, items, changed}."""
+    want = str(language).strip()
+    if not _su().IS_MAC:
+        return {"ok": False, "requested": want, "state": None, "items": [],
+                "error": "language control is implemented for macOS only"}
+    items = read_language_menu()
+    if not items:
+        return {"ok": False, "requested": want, "state": None, "items": [],
+                "error": "Settings > Language menu not readable (no simulator, or no accessibility grant)"}
+    names = [n for n, _ in items]
+    pick = _sw.match_language_item(want, names)
+    before = next((n for n, t in items if t), None)
+    if pick is None:
+        return {"ok": False, "requested": want, "state": before, "items": names,
+                "error": f"no Settings > Language item matches {want!r}"}
+    if pick != before:
+        read_language_menu(click=pick)
+        _su().time.sleep(1.0)
+    after = next((n for n, t in (read_language_menu() or []) if t), None)
+    return {"ok": after == pick, "requested": pick, "state": after,
+            "changed": before != after, "previous": before, "items": names}
+
+
 #: The simulator's phone data link: it reaches a real Android phone through
 #: ``adb forward tcp:7381 tcp:7381`` and nothing else.
 ADB_PORT = 7381

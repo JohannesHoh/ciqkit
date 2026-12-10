@@ -80,7 +80,8 @@ from .framing import (               # noqa: F401  -- re-exported API
 )
 from .fit_panel import (             # noqa: F401  -- re-exported API
     FIT_STAGE_DIR, _BLE_MENU, _fit_osascript, read_fit_playback,
-    read_phone_connection, set_phone_connection, stage_fit_for_panel,
+    read_phone_connection, set_phone_connection,
+    read_language_menu, set_simulator_language, stage_fit_for_panel,
     adb_forward_live, default_phone_link,
     prime_fit_source, start_fit_playback,
 )

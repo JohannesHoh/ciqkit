@@ -1795,7 +1795,7 @@ class Broker:
                          # `id` canonical, `button` alias: proto.button_id.
                          **({"button": b} if (b := proto.button_id(a)) else {}),
                          **({"state": a.get("state", a.get("value"))}
-                            if a.get("kind") == "phone" else {}))
+                            if a.get("kind") in ("phone", "language") else {}))
         if k == ChunkKind.SHOT:
             return s.shot(a["name"],
                           **_given(a, "crop", "frame", "anchor", "out_dir",

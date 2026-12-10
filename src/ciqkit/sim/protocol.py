@@ -331,7 +331,7 @@ def validate_priority(p) -> str | None:
 # canonical (what nav steps and the device's simulator.json call it), ``button``
 # is an accepted alias.
 STEP_KINDS = ("tap", "hold", "swipe", "key", "button", "close_aux", "phone",
-              "fit", "shot_on")
+              "language", "fit", "shot_on")
 PHONE_VALUES = ("connected", "disconnected")
 
 
@@ -442,6 +442,10 @@ def step_errors(step, where: str = "step") -> list[str]:
         t = step.get("timeout", 20)
         if isinstance(t, bool) or not isinstance(t, (int, float)) or not 0 < t <= 600:
             errs.append(f"{where}: shot_on timeout must be a number in (0, 600] seconds")
+    if kind == "language":
+        if not (isinstance(step.get("value"), str) and step.get("value").strip()):
+            errs.append(f"{where}: kind 'language' needs a value (a menu item name or "
+                        f"a CIQ code such as deu)")
     if kind == "phone":
         v = step.get("state", step.get("value"))
         if str(v).lower() not in PHONE_VALUES:
