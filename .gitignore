@@ -58,3 +58,6 @@ htmlcov/
 
 # local agent instructions — do not commit
 CLAUDE.local.md
+
+# The requirements list lives in a private repo, cloned at this path
+docs/requirements/
