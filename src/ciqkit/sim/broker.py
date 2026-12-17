@@ -93,6 +93,11 @@ _CONN_SLOTS = threading.BoundedSemaphore(MAX_CONNS)
 # peer that never sends a newline would otherwise grow the handler's buffer
 # without bound for the whole hour the socket may stay open.
 MAX_LINE = 1024 * 1024
+# Whole time a TCP peer gets to send its auth line. A socket timeout alone is
+# per recv: a peer trickling one byte every few seconds held a handler slot for
+# hours, and MAX_CONNS of those locked every real client out. A client sends
+# its token right after connect(), so this is ample.
+AUTH_DEADLINE_S = 5.0
 # What a build (and, in TEST_BATCH, the test run after it) is given LESS than
 # the chunk's max_s. _run_chunk joins the worker for exactly max_s, so a call
 # handed the full max_s always loses that race: the job then fails as "chunk
@@ -3028,6 +3033,40 @@ def _refuse(conn: socket.socket, resp: dict) -> None:
             pass
 
 
+def _authenticate_within(listener: transport.Listener, conn: socket.socket,
+                         reader, deadline_s: float) -> bool:
+    """``listener.authenticate`` with a total deadline, not a per-recv one.
+
+    Past the deadline a watchdog shuts the socket down, which ends the blocked
+    read (an empty line: not authenticated). The lock keeps it from cutting a
+    connection that has just authenticated."""
+    lock = threading.Lock()
+    state = {"done": False}
+
+    def cut():
+        with lock:
+            if state["done"]:
+                return
+            state["done"] = True
+        try:
+            conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    dog = threading.Timer(deadline_s, cut)
+    dog.daemon = True
+    dog.start()
+    try:
+        ok = listener.authenticate(reader)
+    finally:
+        dog.cancel()
+    with lock:
+        if state["done"]:       # the watchdog won: the socket is already cut
+            return False
+        state["done"] = True
+    return ok
+
+
 def _handle_conn(broker: Broker, conn: socket.socket,
                  listener: transport.Listener | None = None):
     """Serve one client connection: JSON lines in, JSON lines out."""
@@ -3039,8 +3078,8 @@ def _handle_conn(broker: Broker, conn: socket.socket,
                 # Nothing a connection sends is looked at until it has proved
                 # it may talk to us. Short deadline: an unauthenticated peer
                 # must not hold a handler slot for an hour.
-                conn.settimeout(10)
-                if not listener.authenticate(f):
+                conn.settimeout(AUTH_DEADLINE_S)
+                if not _authenticate_within(listener, conn, f, AUTH_DEADLINE_S):
                     # Logs how it failed: a peer that connected and sent
                     # nothing (a port probe, a client that gave up) is not
                     # the same as one holding a wrong token.

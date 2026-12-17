@@ -424,6 +424,43 @@ def test_an_unauthenticated_tcp_peer_runs_nothing(short_runtime_dir, monkeypatch
         th.join(timeout=10)
 
 
+def test_a_tcp_peer_trickling_its_auth_line_loses_its_slot(short_runtime_dir, monkeypatch):
+    """The auth deadline is total, not per recv: a peer sending a byte now and
+    then must not keep a handler slot (MAX_CONNS of them lock everyone out)."""
+    monkeypatch.setenv("CIQSIM_TRANSPORT", "tcp")
+    monkeypatch.setattr(broker_mod, "leaselib", None)
+    monkeypatch.setattr(broker_mod, "AUTH_DEADLINE_S", 0.6)
+    ep = os.path.join(short_runtime_dir, "trickle.sock")
+    th = _start(ep)
+    try:
+        s, _info = _raw_tcp(ep)
+        try:
+            t0 = time.monotonic()
+            dropped = False
+            while time.monotonic() - t0 < 5:      # one byte every 0.2 s, never a newline
+                try:
+                    s.sendall(b"{")
+                    s.settimeout(0.2)
+                    if s.recv(4096) == b"":
+                        dropped = True
+                        break
+                except TimeoutError:
+                    continue
+                except OSError:
+                    dropped = True
+                    break
+                else:
+                    dropped = True          # it answered "unauthorized": also dropped
+                    break
+            assert dropped and time.monotonic() - t0 < 3
+        finally:
+            s.close()
+        assert _rpc(ep, {"op": proto.Op.PING})["ok"] is True
+    finally:
+        _rpc(ep, {"op": proto.Op.SHUTDOWN})
+        th.join(timeout=10)
+
+
 def test_a_stale_endpoint_reads_as_not_running(short_runtime_dir, monkeypatch):
     """A broker that died hard leaves its endpoint file. The client must map
     that to "not running" (ConnectionRefused), never hang or misreport."""
