@@ -48,9 +48,12 @@ jobs:
           PYTHONPATH: src
           # 60 s per push/PR, 10 min on the weekly schedule.
           SECONDS_BUDGET: ${{ github.event_name == 'schedule' && '600' || '60' }}
+          # Through env, not ${{ }} in the script: an expression expanded into run:
+          # becomes shell source, whatever its value.
+          HARNESS: ${{ matrix.harness }}
         run: |
           mkdir -p fuzz-artifacts
-          python "fuzz/${{ matrix.harness }}.py" \
+          python "fuzz/${HARNESS}.py" \
             -max_total_time="$SECONDS_BUDGET" -timeout=5 -rss_limit_mb=2048 \
             -artifact_prefix=fuzz-artifacts/
 
