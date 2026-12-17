@@ -41,9 +41,10 @@ except ImportError:          # nothing to strip if leases cannot load here
 from . import transport
 from .._compat import (IS_WIN, detached_popen, hidden_console_kwargs,
                        try_lock, unlock)
+from .envcfg import env_float
 from .protocol import DEFAULT_PLAYBACK_MS, Job, ChunkKind, Priority
 
-SPAWN_WAIT_S = float(os.environ.get("CIQSIM_SPAWN_WAIT_S", "20"))
+SPAWN_WAIT_S = env_float("CIQSIM_SPAWN_WAIT_S", 20.0)
 
 
 # Read timeout for ops the broker answers at once (status, ping, bump, cancel,
@@ -324,7 +325,7 @@ class Client:
         live jobs refuse it (``force`` cancels them), ``shutting_down`` when the
         broker is on its way out. Waits for the broker's next chunk boundary
         (up to its QUIT_WAIT_S) plus the close itself (CIQSIM_ZOMBIE_GRACE_S)."""
-        grace = float(os.environ.get("CIQSIM_ZOMBIE_GRACE_S", "60"))
+        grace = env_float("CIQSIM_ZOMBIE_GRACE_S", 60.0)
         return _check(self._rpc({"op": proto.Op.QUIT, "force": bool(force)},
                                 read_timeout=30.0 + grace + 15.0))
 

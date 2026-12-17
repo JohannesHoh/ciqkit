@@ -254,11 +254,12 @@ the working tree is CRLF; git normalises on commit.
 · `CIQKIT_DEV_KEY` (developer key; default `~/.config/ciqkit/developer_key.der`)
 · `CIQKIT_APP_DIR` · `CIQKIT_SIGNING_DIR` (ciqkit.app's signing keychain)
 · `CIQKIT_APP_SIGN=adhoc` (tests) · `CIQKIT_BASH` · `CIQKIT_OCR_LANG` · `CIQSIM_TRANSPORT`
-· `CIQSIM_SOCK` · `CIQSIM_IDLE_EXIT_S` (1800) · `CIQSIM_SIM_LEASE_TIMEOUT_S` ·
+· `CIQSIM_SOCK` · `CIQSIM_SPAWN_WAIT_S` (20) · `CIQSIM_MAX_CONNS` (64) · `CIQKIT_PYTHON` · `CIQKIT_SIM_APPS_DIR` · `CIQSIM_IDLE_EXIT_S` (1800) · `CIQSIM_SIM_LEASE_TIMEOUT_S` ·
 `CIQSIM_ZOMBIE_GRACE_S` (60) · `CIQSIM_BUILD_WORKERS` (2; `0` builds in the lane) · `CIQSIM_JOB_RETENTION_S` (900) · `CIQSIM_SHUTDOWN_GRACE_S` (20) ·
 `CIQKIT_SESSION_LABEL` · `CIQKIT_ON_HOLD` (`auto`|`wait`|`fail`, default `auto`: how CLI job commands treat a user hold) · `CIQKIT_PANEL` (`0` stops the broker starting the menu-bar/tray panel) · `CIQKIT_LOG_LEVEL` (`DEBUG` adds per-frame face-detector
 reasoning — first thing to enable when a screenshot comes out wrong) ·
-`XDG_RUNTIME_DIR`.
+`XDG_RUNTIME_DIR`. Numeric `CIQSIM_*` values go through `sim/envcfg.py`: a malformed
+or out-of-range one is logged and the default used, never a crash at import.
 
 ## Scope limits (see docs/scope.md)
 

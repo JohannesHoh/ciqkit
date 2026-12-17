@@ -54,22 +54,23 @@ from .session import SimSession, SimError
 from .. import hold as holdlib
 from .. import lanes as lanes_mod
 from .. import leases as leaselib
+from .envcfg import env_float, env_int
 
 # 30 min. Was 10: the daemon restarted 68 times in 5 days, and every fresh
 # daemon's first load is cold -- it can cost a simulator restart (docs/sim.md).
-IDLE_EXIT_S = float(os.environ.get("CIQSIM_IDLE_EXIT_S", "1800"))
-SIM_LEASE_TIMEOUT_S = float(os.environ.get("CIQSIM_SIM_LEASE_TIMEOUT_S", "180"))
+IDLE_EXIT_S = env_float("CIQSIM_IDLE_EXIT_S", 1800.0)
+SIM_LEASE_TIMEOUT_S = env_float("CIQSIM_SIM_LEASE_TIMEOUT_S", 180.0)
 # How long to wait for a timed-out chunk's worker thread to actually stop before
 # giving up on it and running the next job anyway. See Broker._reap_zombie.
-ZOMBIE_GRACE_S = float(os.environ.get("CIQSIM_ZOMBIE_GRACE_S", "60"))
+ZOMBIE_GRACE_S = env_float("CIQSIM_ZOMBIE_GRACE_S", 60.0)
 # How long a finished job stays visible in `sim status` / answerable by WAIT.
 # Comfortably longer than any client wait timeout, so re-attaching to a job that
 # just finished still works; without it the in-memory table only ever grows.
-JOB_RETENTION_S = float(os.environ.get("CIQSIM_JOB_RETENTION_S", "900"))
+JOB_RETENTION_S = env_float("CIQSIM_JOB_RETENTION_S", 900.0)
 # How long a SHUTDOWN waits for the chunk in flight to reach its boundary before
 # the process exits anyway (killing it mid-chunk). Under Client.shutdown's own
 # 30 s wait, so `ciqkit sim shutdown` still sees the broker go.
-SHUTDOWN_GRACE_S = float(os.environ.get("CIQSIM_SHUTDOWN_GRACE_S", "20"))
+SHUTDOWN_GRACE_S = env_float("CIQSIM_SHUTDOWN_GRACE_S", 20.0)
 # How long restores may keep failing before the jobs the stuck seed gates are
 # failed with the restore error instead of queueing behind it for ever. Time,
 # not a count of attempts: the first retry runs on the very next loop round, so
@@ -87,7 +88,8 @@ SCREEN_KINDS = (ChunkKind.ACT, ChunkKind.SHOT, ChunkKind.REACH, ChunkKind.RECORD
 # Concurrent client connections. Each gets a thread that lives as long as the
 # client holds the socket open, so this is a ceiling on threads, not on
 # throughput -- every op is fast and the queue is what actually serialises work.
-MAX_CONNS = int(os.environ.get("CIQSIM_MAX_CONNS", "64"))
+# At least 1: a zero-slot semaphore turned every connection away.
+MAX_CONNS = env_int("CIQSIM_MAX_CONNS", 64, minimum=1)
 _CONN_SLOTS = threading.BoundedSemaphore(MAX_CONNS)
 # Longest request line a connection may send. Real requests are a few KiB; a
 # peer that never sends a newline would otherwise grow the handler's buffer

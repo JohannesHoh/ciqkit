@@ -238,9 +238,16 @@ The broker also exits on its own after 30 minutes idle
 | `CIQSIM_IDLE_EXIT_S` | Seconds of idleness before the broker exits (default 1800) |
 | `CIQSIM_JOB_RETENTION_S` | How long a finished job stays visible in `sim status` and answerable by `sim wait` (default 900) |
 | `CIQSIM_ZOMBIE_GRACE_S` | How long to wait for a timed-out chunk's worker to stop before running the next job anyway (default 60) |
+| `CIQSIM_SPAWN_WAIT_S` | How long a client waits for an auto-started broker to answer (default 20) |
+| `CIQSIM_MAX_CONNS` | Most client connections the broker serves at once; more are turned away with `busy` (default 64, at least 1) |
+| `CIQKIT_PYTHON` | Interpreter the client starts the broker with; tried first, before its own and its venv's |
+| `CIQKIT_SIM_APPS_DIR` | The simulator's app storage folder (`.../GARMIN/APPS`) that storage seeding writes to, when it is not in the default temp location |
 | `CIQKIT_SESSION_LABEL` | Name shown as the holder in `ciqkit sim status` and `ciqkit lease status` |
 | `XDG_RUNTIME_DIR` | Parent of the private runtime directory, when set (default: `<tmp>/ciqkit-<uid>`; Windows `%LOCALAPPDATA%\ciqkit\runtime`) |
 | `CIQKIT_LOG_LEVEL` | Broker log level (default `INFO`). `DEBUG` adds the face detector's per-frame reasoning — the first thing to turn on when a screenshot comes out wrong. |
+
+A numeric `CIQSIM_*` value that does not parse or is out of range is ignored
+with a warning in the broker log, and the default is used.
 
 ciqkit never writes diagnostics to stdout: the CLI prints JSON there, and the
 MCP server speaks JSON-RPC over it. Everything else goes to the broker log at

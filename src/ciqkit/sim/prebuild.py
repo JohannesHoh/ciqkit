@@ -28,12 +28,14 @@ from dataclasses import dataclass, field
 
 from .. import paths
 from .._compat import TreeHandle, pid_alive
+from .envcfg import env_int
 
 log = logging.getLogger("ciqkit.sim.broker")
 
 # Builds that may run beside the lane at once. 0 turns prebuilding off: every
 # build runs in the lane, as before.
-WORKERS = max(0, int(os.environ.get("CIQSIM_BUILD_WORKERS", "2")))
+# Negative clamps to 0 (build in the lane), as it always did.
+WORKERS = max(0, env_int("CIQSIM_BUILD_WORKERS", 2, minimum=-(2**31)))
 
 # What a push reads beside the .prg. monkeydo pushes ``NAME-settings.json``
 # from next to the .prg when it is there (the app's settings defaults); the
