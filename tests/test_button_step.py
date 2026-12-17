@@ -7,6 +7,7 @@ screen, the error for an unknown id, hold handling, and the enter/esc routing.
 """
 import json
 import os
+import types
 
 import pytest
 
@@ -234,7 +235,10 @@ def test_pm_press_point_repeats_clicks(monkeypatch):
     monkeypatch.setattr(su, "_prepare_input", lambda c: None)
     monkeypatch.setattr(su, "_screen_xy", lambda c, x, y: (x, y))
     monkeypatch.setattr(su, "focus_window", lambda c: None)
-    monkeypatch.setattr(su.pyautogui, "click", lambda x, y: clicks.append((x, y)))
+    # Replace the whole lazy proxy: setattr on su.pyautogui first reads the
+    # old .click, which imports pyautogui -- not installed in CI (no sim extra).
+    monkeypatch.setattr(su, "pyautogui",
+                        types.SimpleNamespace(click=lambda x, y: clicks.append((x, y))))
     monkeypatch.setattr(su.time, "sleep", lambda t: sleeps.append(t))
     su.pm_press_point(object(), 3, 4, delay=0.5, repeat=2, gap_s=0.12)
     assert clicks == [(3, 4), (3, 4)] and sleeps == [0.12, 0.5]
