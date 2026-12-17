@@ -507,6 +507,30 @@ def path_error(p: str) -> str | None:
 _DEVICE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 
 
+def _record_errors(args: dict, where: str) -> list[str]:
+    """RECORD's numbers, each only when present (absent ones take the session
+    default). duration_s 0 captured no frame and then failed writing the GIF
+    with an IndexError, after the LOAD had already run; a string failed inside
+    the session with a TypeError."""
+    def num(v):
+        return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+
+    def integer(v):
+        return not isinstance(v, bool) and isinstance(v, int)
+
+    errs = []
+    a = args
+    if "duration_s" in a and not (num(a["duration_s"]) and 0 < a["duration_s"] <= 600):
+        errs.append(f"{where}: duration_s must be a number of seconds in (0, 600]")
+    if "interval_ms" in a and not (integer(a["interval_ms"]) and 1 <= a["interval_ms"] <= 60_000):
+        errs.append(f"{where}: interval_ms must be an integer in [1, 60000]")
+    if "playback_ms" in a and not (integer(a["playback_ms"]) and 0 <= a["playback_ms"] <= 60_000):
+        errs.append(f"{where}: playback_ms must be an integer in [0, 60000] (0: wall clock)")
+    if "max_frames" in a and not (integer(a["max_frames"]) and a["max_frames"] >= 1):
+        errs.append(f"{where}: max_frames must be a positive integer")
+    return errs
+
+
 def device_error(d: str) -> str | None:
     """Why ``d`` is not a device id, or None."""
     if not _DEVICE_RE.fullmatch(d) or ".." in d:
@@ -597,6 +621,8 @@ def validate_job(job: Job) -> list[str]:
             t = c.args.get("marker_timeout_s", 20)
             if isinstance(t, bool) or not isinstance(t, (int, float)) or not 0 < t <= 600:
                 errs.append(f"{where}: marker_timeout_s must be a number in (0, 600]")
+        elif c.kind == ChunkKind.RECORD:
+            errs.extend(_record_errors(c.args, where))
         elif c.kind == ChunkKind.REACH:
             steps = c.args.get("steps") or []
             if not isinstance(steps, list):

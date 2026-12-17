@@ -486,3 +486,22 @@ def test_ordinary_shot_names_pass():
     for name in ("home", "detail screen", "v1.2-dark", "..dots"):
         job = proto.Job(app="a", chunks=[proto.Chunk(kind="shot", args={"name": name})])
         assert proto.validate_job(job) == [], name
+
+
+@pytest.mark.parametrize("bad", [
+    {"duration_s": 0}, {"duration_s": -3}, {"duration_s": "x"}, {"duration_s": float("nan")},
+    {"duration_s": 601}, {"duration_s": True}, {"interval_ms": 0}, {"interval_ms": -5},
+    {"interval_ms": 1.5}, {"playback_ms": -1}, {"max_frames": 0},
+])
+def test_record_numbers_out_of_range_are_refused_before_anything_runs(bad):
+    # duration_s 0 captured no frame, then failed writing the GIF (IndexError)
+    # after the LOAD had already run.
+    args = {"name": "clip", "duration_s": 8.0, "interval_ms": 200, "playback_ms": 100, **bad}
+    job = proto.Job(app="a", chunks=[proto.Chunk(kind="record", args=args)])
+    assert proto.validate_job(job)
+
+
+def test_record_chunks_from_the_front_ends_pass(project):
+    chunks = jobs.record_chunks(project=str(project), device="venu3", name="clip",
+                                duration_s=8.0, interval_ms=200, playback_ms=0)
+    _valid(chunks, project)
