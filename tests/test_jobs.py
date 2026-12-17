@@ -455,3 +455,34 @@ def test_the_wait_covers_the_off_lane_build(project):
     seeded = jobs.make_job(app="a", device="venu3", chunks=jobs.screen_chunks(
         project=str(project), device="venu3", name="h", seed={"X": "1"}))
     assert proto.prebuild_budget_s(seeded) == 0
+
+
+@pytest.mark.parametrize("device", ["../x", "/etc", "venu3 --evil", "a..b", "", "C:x", "ven\\u3"])
+def test_device_that_is_not_an_id_is_refused(device):
+    # The device is joined into Devices/<device>/simulator.json and substituted
+    # into the build command before shlex.split: a path or a space escapes both.
+    job = proto.Job(app="a", device=device, chunks=[proto.Chunk(kind="restore")])
+    assert any(e.startswith("device ") for e in proto.validate_job(job))
+
+
+@pytest.mark.parametrize("device", ["venu3", "fenix7xpro", "approachs7042mm", "fr965", "edge_1050",
+                                    "epix2pro47mm.v2"])
+def test_real_device_ids_pass(device):
+    job = proto.Job(app="a", device=device, chunks=[proto.Chunk(kind="restore")])
+    assert proto.validate_job(job) == []
+
+
+@pytest.mark.parametrize("name", ["../x", "a/b", "a\\b", "C:x", "..", ".", "/abs"])
+def test_shot_and_record_names_cannot_leave_out_dir(name):
+    for kind in ("shot", "record"):
+        job = proto.Job(app="a", chunks=[proto.Chunk(kind=kind, args={"name": name})])
+        assert any("name must be a plain file name" in e for e in proto.validate_job(job)), kind
+    step = {"kind": "shot_on", "marker": "m", "name": name}
+    act = proto.Job(app="a", chunks=[proto.Chunk(kind="act", args=step)])
+    assert any("name must be a plain file name" in e for e in proto.validate_job(act))
+
+
+def test_ordinary_shot_names_pass():
+    for name in ("home", "detail screen", "v1.2-dark", "..dots"):
+        job = proto.Job(app="a", chunks=[proto.Chunk(kind="shot", args={"name": name})])
+        assert proto.validate_job(job) == [], name

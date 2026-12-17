@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass, field, asdict
@@ -439,6 +440,8 @@ def step_errors(step, where: str = "step") -> list[str]:
             errs.append(f"{where}: kind 'shot_on' needs a marker (console text to wait for)")
         if not (isinstance(step.get("name"), str) and step.get("name")):
             errs.append(f"{where}: kind 'shot_on' needs a name (the PNG's file name)")
+        elif (e := name_error(step["name"])) is not None:
+            errs.append(f"{where}: name {e}")
         t = step.get("timeout", 20)
         if isinstance(t, bool) or not isinstance(t, (int, float)) or not 0 < t <= 600:
             errs.append(f"{where}: shot_on timeout must be a number in (0, 600] seconds")
@@ -496,6 +499,35 @@ def path_error(p: str) -> str | None:
     return None
 
 
+# A Connect IQ device id (venu3, fenix7xpro, approachs7042mm): the name of a
+# directory under the SDK's Devices folder. It is joined into a path
+# (Devices/<device>/simulator.json) and substituted into the build command
+# template before shlex.split, so `../x`, an absolute path or a space must not
+# get through: they read another directory's files or add build-script args.
+_DEVICE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+
+
+def device_error(d: str) -> str | None:
+    """Why ``d`` is not a device id, or None."""
+    if not _DEVICE_RE.fullmatch(d) or ".." in d:
+        return ("must be a device id (letters, digits, '_', '.', '-'), "
+                f"got {d!r}")
+    return None
+
+
+def name_error(n: str) -> str | None:
+    """Why ``n`` cannot be an output file name (``<out_dir>/<n>.png``), or None.
+
+    A plain file name only: a separator or ``..`` wrote the PNG/GIF outside
+    out_dir, over whatever was there. Both separators on every OS, so a job
+    that is valid on one platform is valid on all of them."""
+    if any(c in n for c in "/\\:") or n in (".", ".."):
+        return f"must be a plain file name (no path separators, drive or '..'), got {n!r}"
+    if (e := path_error(n)) is not None:
+        return e
+    return None
+
+
 def validate_job(job: Job) -> list[str]:
     """Everything wrong with a submitted job, empty when it can be queued.
 
@@ -512,6 +544,8 @@ def validate_job(job: Job) -> list[str]:
         v = getattr(job, name)
         if not isinstance(v, str):
             errs.append(f"{name} must be a string, got {type(v).__name__}")
+    if isinstance(job.device, str) and (e := device_error(job.device)):
+        errs.append(f"device {e}")
     if not job.chunks:
         # Zero chunks is never runnable and never terminal: its WAIT hung to
         # the timeout and it kept the broker from ever idling out.
@@ -549,6 +583,9 @@ def validate_job(job: Job) -> list[str]:
         for a in PATH_ARGS:
             if isinstance(v := c.args.get(a), str) and (e := path_error(v)):
                 errs.append(f"{where}: {a} {e}")
+        if c.kind in (ChunkKind.SHOT, ChunkKind.RECORD) and isinstance(
+                v := c.args.get("name"), str) and v and (e := name_error(v)):
+            errs.append(f"{where}: name {e}")
         if c.kind == ChunkKind.ACT:
             errs.extend(step_errors(c.args, where))
         elif c.kind == ChunkKind.LOAD and c.args.get("fit") is not None:
