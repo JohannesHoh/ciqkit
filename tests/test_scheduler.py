@@ -35,6 +35,10 @@ class FakeSession:
         self.prebuild_spans = []
         self.prebuild_s = 0.0
         self.prebuild_fails = None     # an error message, to fail every build
+        # A threading.Event every build waits on after it is recorded as started,
+        # when set: lets a test hold builds until it has queued everything,
+        # instead of racing a fixed prebuild_s against a loaded CI machine.
+        self.prebuild_gate = None
         self.seed_at = []              # when each seed landed
         self.current = None
         self.log = []          # list of (job_label, kind)
@@ -160,6 +164,8 @@ def fake_builder(monkeypatch, tmp_path):
             n[0] += 1
             k = n[0]
             fake.prebuilds.append((app_dir, device, fake.seeded))
+        if fake.prebuild_gate is not None:
+            assert fake.prebuild_gate.wait(30), "the test never opened prebuild_gate"
         time.sleep(fake.prebuild_s)
         with fake.lock:
             fake.prebuild_spans.append((t0, time.time()))
@@ -1878,7 +1884,9 @@ def test_an_urgent_jobs_build_goes_ahead_of_queued_batch_builds_of_its_tree(tmp_
     """The pool chooses by job priority, not submission order: an urgent job's
     build must not wait behind every earlier batch build of the same app."""
     b, fake, _ = _run_broker()
-    fake.prebuild_s = 0.4
+    # Held open until all four are queued: with a fixed 0.4 s build, a loaded
+    # machine let b1 finish before the urgent job was even submitted.
+    fake.prebuild_gate = threading.Event()
     app_dir = str(tmp_path / "projP")
     first = _built_job("b1", Priority.BATCH, app_dir, device="d1")
     b.handle({"op": Op.SUBMIT, "job": first.to_dict()})
@@ -1887,6 +1895,7 @@ def test_an_urgent_jobs_build_goes_ahead_of_queued_batch_builds_of_its_tree(tmp_
     urgent = _built_job("urgent", Priority.URGENT, app_dir, device="urg")
     for j in others + [urgent]:
         b.handle({"op": Op.SUBMIT, "job": j.to_dict()})
+    fake.prebuild_gate.set()
     for j in [first, urgent] + others:
         assert _wait_done(b, j.id).state == JobState.DONE
     b.handle({"op": Op.SHUTDOWN})
@@ -1897,7 +1906,9 @@ def test_a_busy_tree_does_not_hold_pool_workers_from_other_trees(tmp_path):
     """Builds of one tree run one at a time; a worker must not park on that
     tree's lock while a build of another tree waits behind it."""
     b, fake, _ = _run_broker()
-    fake.prebuild_s = 0.5
+    # a1 is held open, not timed: with a fixed 0.5 s build, a loaded machine let
+    # it finish before "other" was submitted, and a2 then went second.
+    fake.prebuild_gate = threading.Event()
     a = str(tmp_path / "projA")
     first = _built_job("a1", Priority.BATCH, a, device="a1")
     b.handle({"op": Op.SUBMIT, "job": first.to_dict()})
@@ -1907,6 +1918,11 @@ def test_a_busy_tree_does_not_hold_pool_workers_from_other_trees(tmp_path):
             _built_job("other", Priority.BATCH, str(tmp_path / "projB"), device="bb")]
     for j in rest:
         b.handle({"op": Op.SUBMIT, "job": j.to_dict()})
+    try:
+        # The free worker takes the other tree while a1 still holds projA.
+        _wait_for(lambda: len(fake.prebuilds) >= 2, what="a second build started")
+    finally:
+        fake.prebuild_gate.set()
     for j in [first] + rest:
         assert _wait_done(b, j.id).state == JobState.DONE
     b.handle({"op": Op.SHUTDOWN})
