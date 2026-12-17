@@ -150,6 +150,19 @@ def _run(argv, **kw):
         raise AppError(f"{argv[0]} did not finish within 120 s") from exc
 
 
+def _security_secret(args: list[str], what: str):
+    """``security <args>`` with the keychain password kept off argv.
+
+    Any local user can read another process's argv (``ps``) while it runs; in
+    ``-i`` mode ``security`` reads the command line from stdin instead. One
+    command per call so a failure is attributed to its own step (``-i`` would
+    carry on with the next line)."""
+    if any('"' in a or "\n" in a for a in args):
+        raise AppError(f"{what}: cannot pass {args!r} to security -i")
+    line = " ".join(f'"{a}"' for a in args) + "\n"
+    return _check(_run(["security", "-i"], input=line), what)
+
+
 def _digest(python: str, signer: str) -> str:
     return hashlib.sha256("\0".join((_SOURCE, python, _install_dir(), signer)).encode()
                           ).hexdigest()
@@ -213,16 +226,16 @@ def _create_identity(d: str) -> None:
         kc = _keychain()
         if os.path.lexists(kc):
             os.unlink(kc)
-        _check(_run(["security", "create-keychain", "-p", password, kc]), "create-keychain")
+        _security_secret(["create-keychain", "-p", password, kc], "create-keychain")
         # No auto-lock: install unlocks it anyway, but a lock mid-sign would prompt.
         _check(_run(["security", "set-keychain-settings", kc]), "set-keychain-settings")
-        _check(_run(["security", "unlock-keychain", "-p", password, kc]), "unlock-keychain")
+        _security_secret(["unlock-keychain", "-p", password, kc], "unlock-keychain")
         _check(_run(["security", "import", p12, "-k", kc, "-P", "ciqkit", "-f", "pkcs12",
                      "-T", "/usr/bin/codesign"]), "importing the certificate")
         # Without this, codesign asks for the key in a dialog nobody at a phone
         # can answer.
-        _check(_run(["security", "set-key-partition-list", "-S", "apple-tool:,apple:",
-                     "-s", "-k", password, kc]), "set-key-partition-list")
+        _security_secret(["set-key-partition-list", "-S", "apple-tool:,apple:",
+                          "-s", "-k", password, kc], "set-key-partition-list")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -234,8 +247,8 @@ def _identity() -> str:
         try:
             with open(os.path.join(d, "password")) as f:
                 password = f.read().strip()
-            _check(_run(["security", "unlock-keychain", "-p", password, _keychain()]),
-                   "unlock-keychain")
+            _security_secret(["unlock-keychain", "-p", password, _keychain()],
+                             "unlock-keychain")
             r = _check(_run(["security", "find-certificate", "-c", _CN, "-Z", _keychain()]),
                        "find-certificate")
             for line in r.stdout.splitlines():

@@ -356,3 +356,16 @@ def test_doctor_off_macos_adds_nothing(monkeypatch):
     monkeypatch.setattr(preflight, "check_once", lambda: {"warnings": []})
     monkeypatch.setattr(doctor, "_own_permissions", lambda: pytest.fail("asked macOS"))
     assert doctor._preflight() == {"warnings": []}
+
+
+def test_keychain_password_goes_through_stdin_not_argv(monkeypatch):
+    # Any local user can read argv with ps; `security -i` takes the command on stdin.
+    seen = []
+    monkeypatch.setattr(macapp, "_run", lambda argv, **kw: (
+        seen.append((argv, kw.get("input"))) or subprocess.CompletedProcess(argv, 0, "", "")))
+    macapp._security_secret(["unlock-keychain", "-p", "s3cret", "/a b/k.keychain-db"], "unlock")
+    (argv, stdin), = seen
+    assert argv == ["security", "-i"] and "s3cret" not in " ".join(argv)
+    assert stdin == '"unlock-keychain" "-p" "s3cret" "/a b/k.keychain-db"\n'
+    with pytest.raises(macapp.AppError):
+        macapp._security_secret(["unlock-keychain", "-p", "x", 'a"b'], "unlock")
