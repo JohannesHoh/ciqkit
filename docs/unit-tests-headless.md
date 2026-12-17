@@ -24,8 +24,8 @@ Exit 0 = pass, 1 = tests failed, 2 = setup problem. `--host` runs
 `orb -m <machine> docker run ...`; OrbStack mounts your Mac's `/Users` into
 machines at the same path, and the script checks the project path is visible
 there. Docker must already be installed on that machine. The image
-(`ghcr.io/matco/connectiq-tester`, override with `--image` or
-`CIQKIT_TESTER_IMAGE`) contains the SDK and simulator: it is your pull, and
+(`ghcr.io/matco/connectiq-tester`, pinned by digest in the script; override
+with `--image` or `CIQKIT_TESTER_IMAGE`) contains the SDK and simulator: it is your pull, and
 ciqkit ships none of it. Check the image's platform with
 `docker manifest inspect ghcr.io/matco/connectiq-tester:latest`; on an arm64
 host an amd64-only image needs emulation (`--platform linux/amd64`, which the

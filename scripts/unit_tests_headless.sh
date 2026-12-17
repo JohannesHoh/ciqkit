@@ -4,7 +4,12 @@
 # Usage: unit_tests_headless.sh [--host MACHINE] [--image IMG] PROJECT_DIR [DEVICE [CERT]]
 # Exit: 0 pass, 1 test failure, 2 setup problem (no docker, bad path).
 set -u
-host="" image="${CIQKIT_TESTER_IMAGE:-ghcr.io/matco/connectiq-tester:latest}"
+# Pinned by digest (the :latest index as of 2026-12-17): the container gets the
+# project mounted read-write, so a re-pushed tag must not silently change what
+# runs there. To move on, look up the new digest and update it here, or pass
+# --image / CIQKIT_TESTER_IMAGE.
+default_image="ghcr.io/matco/connectiq-tester:latest@sha256:802009faf9d65f4c321c059038272e027a79b120cf932abbb00856ae7cc4204f"
+host="" image="${CIQKIT_TESTER_IMAGE:-$default_image}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --host) host="${2:?--host needs a machine}"; shift 2 ;;
