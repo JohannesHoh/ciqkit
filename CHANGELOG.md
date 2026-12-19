@@ -46,7 +46,7 @@ has, install from a clone (`pip install -e ".[sim]"`).
   in-memory ring (every capture of a job, 400 frames / 150 MB; identical
   neighbours skipped), so a viewer that peeks every few
   seconds can go back to the screens in between. Writes `DIR/<n>.png`, prints one
-  JSON line `{ok, frames: [{file, captured_at, job, label, crop}]}`. Never starts a
+  JSON line `{ok, frames: [{file, captured_at, job, label, app, device_name, crop}]}`. Never starts a
   broker or a simulator: with none running, or one from before the op, the list is
   empty. Protocol op `peek_history`.
 * `ciqkit sim quit [--force]` closes the simulator app. While jobs are live

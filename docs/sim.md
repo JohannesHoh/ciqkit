@@ -598,7 +598,7 @@ the reply without the image bytes:
 `ciqkit sim peek-history --since EPOCH_S --out-dir DIR [--crop display|watch] [--max N]`
 writes the screens a running broker's jobs captured after `--since` as
 `DIR/0.png`, `DIR/1.png`, ..., oldest first, and prints one JSON line:
-`{"ok": true, "frames": [{"file", "captured_at", "job", "label", "crop"}]}`.
+`{"ok": true, "frames": [{"file", "captured_at", "job", "label", "app", "device_name", "crop"}]}`.
 A viewer that peeks every few seconds collects them to go back to the screens a
 test run passed through in between; pass the last `captured_at` back as `--since`
 to page on (`--max`, 1-30, default 30).
@@ -611,14 +611,16 @@ to page on (`--max`, 1-30, default 30).
   than slowing the job. Nothing is
   written to disk, and the ring goes when the broker idle-exits.
 * `job` is the job id, `label` the job's label (or its app id), at most 80
-  characters. `--crop watch` is Garmin's device artwork, as for `peek`.
+  characters. `app` is the app the job drives, `device_name` the watch model the
+  simulator had loaded when the frame was taken (null when its window did not say).
+  `--crop watch` is Garmin's device artwork, as for `peek`.
 * Never starts a broker (not through ciqkit.app either) or a simulator, never
   focuses, clicks or launches; answered during a user hold and during a chunk.
   No broker running, or one from before the op (it answers "unknown op"):
   `{"ok": true, "frames": []}`. `--out-dir` missing or not a directory: exit 2
   with `{"ok": false, "error"}`.
 * Protocol: `{op: "peek_history", since, crop?, max?}` ->
-  `{ok, frames: [{png_b64, captured_at, job, label, crop}]}`.
+  `{ok, frames: [{png_b64, captured_at, job, label, app, device_name, crop}]}`.
 
 `ciqkit sim status --json` prints the status reply as JSON; each job carries
 `created`, `started` (epoch s), `running_s`, `owner` (`CIQKIT_SESSION_LABEL`) and

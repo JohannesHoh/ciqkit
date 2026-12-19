@@ -1175,7 +1175,7 @@ def _peek_cmd(c: Client, args) -> int:
 def _peek_history_cmd(c: Client, args) -> int:
     """`sim peek-history --since T --out-dir DIR`: write each kept job frame as
     ``DIR/<n>.png`` and print one JSON line ``{ok, frames: [{file, captured_at,
-    job, label, crop}]}``. Exit 0, also with no frames; 2 for a bad argument;
+    job, label, app, device_name, crop}]}``. Exit 0, also with no frames; 2 for a bad argument;
     1 when the broker answered an error.
 
     Never starts a broker (not even through ciqkit.app, unlike `peek`) and
@@ -1204,6 +1204,8 @@ def _peek_history_cmd(c: Client, args) -> int:
         _write_atomic(path, base64.b64decode(f["png_b64"]))
         frames.append({"file": path, "captured_at": f.get("captured_at"),
                        "job": f.get("job", ""), "label": f.get("label", ""),
+                       # "" / None from a broker from before they were kept
+                       "app": f.get("app", ""), "device_name": f.get("device_name"),
                        "crop": f.get("crop", args.crop)})
     print(json.dumps({"ok": True, "frames": frames}))
     return 0

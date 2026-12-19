@@ -1409,7 +1409,9 @@ class Broker:
                                      name="peek-history", daemon=True).start()
             job = self.jobs.get(job_id)
             label = (job.label or job.app) if job is not None else ""
-            q.put_nowait((img, captured_at, job_id, str(label)[:HISTORY_LABEL_MAX]))
+            app = os.path.basename(str(job.app or "").rstrip("/\\")) if job is not None else ""
+            q.put_nowait((img, captured_at, job_id, str(label)[:HISTORY_LABEL_MAX],
+                          app[:HISTORY_LABEL_MAX]))
         except queue.Full:
             pass    # the encoder is behind: this frame is skipped, not waited for
         except Exception:
@@ -1423,7 +1425,8 @@ class Broker:
             except Exception:
                 log.debug("peek history encode failed", exc_info=True)
 
-    def _history_add(self, img, captured_at: float, job: str, label: str) -> bool:
+    def _history_add(self, img, captured_at: float, job: str, label: str,
+                     app: str = "") -> bool:
         """Append one frame to the ring: skipped when identical to the newest
         one (or not newer), then trimmed to HISTORY_MAX_FRAMES and
         HISTORY_MAX_BYTES, oldest out. Kept as the raw window grab in PNG,
@@ -1437,7 +1440,7 @@ class Broker:
         img.save(buf, format="PNG", compress_level=1)
         png = buf.getvalue()
         entry = {"png": png, "views": {}, "captured_at": float(captured_at), "job": job,
-                 "label": label, "device": _device_name(img), "hash": digest,
+                 "label": label, "app": app, "device": _device_name(img), "hash": digest,
                  "size": len(png)}
         with self._history_lock:
             ring = self._history
@@ -1491,7 +1494,8 @@ class Broker:
                 continue
             frames.append({"png_b64": base64.b64encode(png).decode("ascii"),
                            "captured_at": e["captured_at"], "job": e["job"],
-                           "label": e["label"], "crop": used})
+                           "label": e["label"], "app": e["app"],
+                           "device_name": e["device"], "crop": used})
         return {"ok": True, "frames": frames}
 
     def _timed_chunk(self, job: Job, chunk: Chunk):

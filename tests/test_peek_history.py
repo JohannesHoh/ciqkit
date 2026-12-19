@@ -136,6 +136,7 @@ def test_a_jobs_captures_reach_the_ring_with_its_id_and_label():
         assert [_pixel(f)[0] for f in frames] == [1, 2, 3]
         assert {f["job"] for f in frames} == {job.id}
         assert frames[0]["label"] == job.label[:80]
+        assert frames[0]["app"] == "appA"
     finally:
         b.handle({"op": Op.SHUTDOWN})
 
@@ -179,6 +180,14 @@ def test_a_missing_out_dir_is_refused(tmp_path, capsys, no_spawn):
         assert r["ok"] is False and "out-dir" in r["error"]
 
 
+def test_a_frame_names_the_app_and_the_watch_model_it_was_taken_on(broker):
+    img = _img(1)
+    img.info["ciq_device_name"] = "fenix 8"
+    broker._history_add(img, 1.0, "j", "L", "my-app")
+    f = _hist(broker)["frames"][0]
+    assert (f["app"], f["device_name"]) == ("my-app", "fenix 8")
+
+
 def test_a_broker_from_before_the_op_reads_as_no_frames(monkeypatch):
     monkeypatch.setattr(client.Client, "_rpc", lambda self, req, **k: proto.error_reply(
         proto.E_BAD_REQUEST, f"unknown op {req['op']}"))
@@ -202,5 +211,6 @@ def test_frames_are_written_and_listed(tmp_path, capsys, monkeypatch, no_spawn):
     assert sent == [{"op": Op.PEEK_HISTORY, "since": 5.0, "max": 5}]
     assert r["ok"] and [f["captured_at"] for f in r["frames"]] == [6.0, 7.0]
     assert r["frames"][1] == {"file": str((tmp_path / "1.png").resolve()), "captured_at": 7.0,
-                              "job": "j2", "label": "B", "crop": "display"}
+                              "job": "j2", "label": "B", "app": "", "device_name": None,
+                              "crop": "display"}
     assert Image.open(r["frames"][0]["file"]).getpixel((0, 0))[0] == 2

@@ -667,7 +667,7 @@ class Op:
     # skipped; passive PEEK grabs are not in it). Memory only: never focuses,
     # clicks or launches, answered during a user hold and during a chunk.
     # {op, since: epoch s, crop?: one of PEEK_CROPS, max?: 1..30} ->
-    # {ok, frames: [{png_b64, captured_at, job, label, crop}]}, oldest first,
+    # {ok, frames: [{png_b64, captured_at, job, label, app, device_name, crop}]}, oldest first,
     # strictly after `since`; page by passing the last captured_at back. A
     # broker from before it answers "unknown op": read that as no frames.
     # See Broker._peek_history.
