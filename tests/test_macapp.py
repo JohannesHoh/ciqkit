@@ -367,5 +367,7 @@ def test_keychain_password_goes_through_stdin_not_argv(monkeypatch):
     (argv, stdin), = seen
     assert argv == ["security", "-i"] and "s3cret" not in " ".join(argv)
     assert stdin == '"unlock-keychain" "-p" "s3cret" "/a b/k.keychain-db"\n'
-    with pytest.raises(macapp.AppError):
-        macapp._security_secret(["unlock-keychain", "-p", "x", 'a"b'], "unlock")
+    with pytest.raises(macapp.AppError) as ei:
+        macapp._security_secret(["unlock-keychain", "-p", "s3cret", 'a"b'], "unlock")
+    # The refusal reaches the terminal and the log: it must not carry the password.
+    assert "s3cret" not in str(ei.value)

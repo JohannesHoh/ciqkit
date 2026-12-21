@@ -158,7 +158,11 @@ def _security_secret(args: list[str], what: str):
     command per call so a failure is attributed to its own step (``-i`` would
     carry on with the next line)."""
     if any('"' in a or "\n" in a for a in args):
-        raise AppError(f"{what}: cannot pass {args!r} to security -i")
+        # Never the arguments themselves: one of them is the password, and this
+        # text reaches the terminal, the log and an agent's transcript.
+        raise AppError(f"{what}: an argument holds a double quote or a line break, which "
+                       f"security -i cannot take (is one in the signing folder's path, "
+                       f"{_signing_dir()!r}?)")
     line = " ".join(f'"{a}"' for a in args) + "\n"
     return _check(_run(["security", "-i"], input=line), what)
 
