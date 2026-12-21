@@ -30,6 +30,21 @@ from dataclasses import dataclass, field
 from . import hold as holdlib
 from . import paths
 
+
+def _is_loopback_http(url: str) -> bool:
+    """True for an http URL whose HOST is this machine. Judged on the parsed
+    host, not the text's start: ``http://localhost.evil.example`` and
+    ``http://127.0.0.1@evil.example`` both begin like a local address, and the
+    panel opens this URL in the user's browser on a click."""
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(url)
+        _ = u.port    # raises ValueError on a port that is not a number
+    except ValueError:
+        return False
+    return (u.scheme == "http" and u.username is None and u.password is None
+            and u.hostname in ("127.0.0.1", "localhost", "::1"))
+
 log = logging.getLogger("ciqkit.panel")
 
 AUTO_EXIT_IDLE_S = 60.0     # --auto: gone this long after the broker and any hold are
@@ -605,7 +620,7 @@ def _origin_mac(pid: int) -> Origin:
         if "WATERPLANE_SESSION_ID" in env:
             break
     sid, api = env.get("WATERPLANE_SESSION_ID"), env.get("WATERPLANE_API")
-    if sid and api and api.startswith(("http://127.0.0.1", "http://localhost")):
+    if sid and api and _is_loopback_http(api):
         # waterplane's web app opens a session from the hash (#a=<id>)
         return Origin(pid, where, f"Claude session {sid}", url=f"{api.rstrip('/')}/#a={sid}")
     # The app's own process, not a helper bundle inside it (VS Code's terminals

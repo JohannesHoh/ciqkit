@@ -488,3 +488,15 @@ def test_poller_collects_lane_pids(monkeypatch):
     b = {"jobs": [{"state": "queued", "client_pid": 7}], "lanes": _LANES}
     assert set(poller._origins(b)) == {5, 6, 7, 9}
     assert poller._origins({"jobs": []}) == {}
+
+
+@pytest.mark.parametrize("url,ok", [
+    ("http://127.0.0.1:8770", True), ("http://localhost:8770/", True), ("http://[::1]:8770", True),
+    ("http://localhost.evil.example", False), ("http://127.0.0.1.evil.example/", False),
+    ("http://127.0.0.1@evil.example", False), ("http://localhost:x", False),
+    ("https://127.0.0.1", False), ("file:///etc/passwd", False), ("", False),
+])
+def test_open_session_link_is_only_ever_this_machine(url, ok):
+    # The panel opens this URL in the browser on a click; it comes from another
+    # process's environment, so "starts like localhost" is not enough.
+    assert panel._is_loopback_http(url) is ok
