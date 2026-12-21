@@ -65,7 +65,8 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node: ["18", "22"]
+        # 20.19 is the floor: the css-what override (package.json) needs it.
+        node: ["20", "22"]
     defaults:
       run:
         working-directory: tools/sdk-mcp

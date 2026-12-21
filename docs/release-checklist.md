@@ -127,7 +127,7 @@ On the **public** repository (see E for which one that is):
   the repo):
   `python 3.11 (ubuntu-latest)`, `python 3.13 (ubuntu-latest)`,
   `python 3.11 (macos-latest)`, `python 3.13 (macos-latest)`,
-  `sdk-mcp (node 18)`, `sdk-mcp (node 22)`,
+  `sdk-mcp (node 20)`, `sdk-mcp (node 22)`,
   `no redistributed Garmin material`.
 * **Actions → General**: workflow permissions "Read repository contents"
   (the workflows ask for more where they need it).

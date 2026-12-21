@@ -92,7 +92,7 @@ generate it rather than a misleading "not found".
 
 `npm run bundle` (in `tools/sdk-mcp`, after `npm install`) writes
 `dist/ciqkit-sdk-mcp.mjs`: the whole server in one ESM file that needs only
-Node 18+ at runtime — no `node_modules`. Copy it into your project and point it
+Node 20.19+ at runtime — no `node_modules`. Copy it into your project and point it
 at a data directory of your own:
 
 ```jsonc

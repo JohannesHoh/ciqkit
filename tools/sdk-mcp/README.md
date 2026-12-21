@@ -74,7 +74,7 @@ over the user cache). See [docs/sdk-mcp.md](../../docs/sdk-mcp.md#vendoring-a-si
 | `garmin_get_gotchas` | the curated pitfalls database, filterable by API, severity, tag or text |
 | `garmin_get_device_info` | buttons, touch support, back gesture and display type per device |
 
-Requires Node 18+.
+Requires Node 20.19+.
 
 Full documentation: [docs/sdk-mcp.md](../../docs/sdk-mcp.md), including how the
 index is generated, what `device-info` does and does not guarantee, and the
