@@ -61,9 +61,13 @@ def device_name_from_title(title: str) -> str | None:
     if not t.startswith(DEVICE_TITLE_PREFIX):
         return None
     t = t[len(DEVICE_TITLE_PREFIX):].strip().lstrip("-\u2013\u2014:").strip()
-    t = re.sub(r"\s*\([\d.]+\)\s*$", "", t)
-    t = re.sub(r"\s+", " ", re.sub("[\u00ae\u2122]", "", t)).strip()
-    return t or None
+    return plain_device_name(re.sub(r"\s*\([\d.]+\)\s*$", "", t)) or None
+
+
+def plain_device_name(name: str) -> str:
+    """A device's display name without trademark signs: how
+    :func:`device_name_from_title` gives it, so the two can be compared."""
+    return re.sub(r"\s+", " ", re.sub("[\u00ae\u2122]", "", name or "")).strip()
 
 
 def parse_windows(text: str) -> list[Win]:

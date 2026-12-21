@@ -73,7 +73,7 @@ from .framing import (               # noqa: F401  -- re-exported API
     _autocrop_native_to_screen, _detect_sdk_screen_rect, _sdk_device_png_path,
     apply_device_art_frame, autocrop_screen_box, detect_device_art_geometry,
     device_art_canvas_mask, device_art_screen_circle, device_art_watch_box,
-    find_display_circle,
+    device_ids_named, find_display_circle,
     looks_like_app_loaded, sim_display_box,
     sim_device_keys, sim_device_point, sim_button_point, explain_device_alignment,
     frame_device_art_capture, make_framed_screenshot, make_sdk_framed_screenshot,

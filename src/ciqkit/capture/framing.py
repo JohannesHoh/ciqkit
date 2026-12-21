@@ -1151,40 +1151,155 @@ def _plateau_metrics(ext, cxs):
             (float(plateau.min()) + float(plateau.max())) / 2.0)
 
 
-def _sdk_body_metrics(device_id):
+@functools.lru_cache(maxsize=2)
+def _device_names(root, _mtime_ns):
+    """{display name: (device ids)} of the devices installed under ``root``."""
+    import json
+
+    from .simwindows import plain_device_name
+    names = {}
+    for dev in sorted(os.listdir(root)):
+        try:
+            with open(os.path.join(root, dev, "compiler.json"), encoding="utf-8") as fh:
+                name = plain_device_name(json.load(fh)["displayName"])
+        except (OSError, KeyError, TypeError, ValueError, AttributeError):
+            continue
+        names.setdefault(name, []).append(dev)
+    return {n: tuple(ids) for n, ids in names.items()}
+
+
+def device_ids_named(name):
+    """The installed devices whose display name is ``name`` as the simulator's
+    window title gives it (:func:`simwindows.device_name_from_title`); () when
+    none is. Several devices can share one name."""
+    from ..sdk import devices_root
+    root = devices_root()
+    if not root or not name:
+        return ()
+    try:
+        return _device_names(root, os.stat(root).st_mtime_ns).get(name, ())
+    except OSError:
+        return ()
+
+
+def _sim_profile_art(device_id):
+    """``(device image path, display rect (x0, y0, x1, y1) on it)`` as the
+    device's simulator.json states them, or None.
+
+    The profile names its image, and for about a quarter of the installed
+    devices that is not ``<id>.png``: ``device.png`` on the newer ones
+    (instinct3solar45mm, fr970, venu445mm), an older spelling on others
+    (``fenix5_plus.png``)."""
+    import json
+    path = _sim_json_path(device_id)
+    if not path:
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            d = json.load(fh)
+        loc = d["display"]["location"]
+        x, y = int(loc["x"]), int(loc["y"])
+        rect = (x, y, x + int(loc["width"]), y + int(loc["height"]))
+        png = os.path.join(os.path.dirname(path), d["image"])
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    return (png, rect) if os.path.isfile(png) else None
+
+
+# How far the PNG's transparent cut-out may differ from the display rect the
+# profile declares and still be taken as the display.
+_CUTOUT_SLACK = 2
+
+
+def _sdk_screen_rect(png, declared):
+    """The display on a device PNG: its transparent cut-out where that agrees
+    with the rect the profile declares, else the declared one. The cut-out is
+    not always the display: opaque glass has none (fenix8solar51mm), the
+    Instinct's holds only part of it, and a transparent surround (venu) makes
+    it far too big."""
+    try:
+        cut = _detect_sdk_screen_rect(png)
+    except RuntimeError:
+        cut = None
+    if declared is None:
+        if cut is None:
+            raise RuntimeError("no display rect for this device")
+        return cut
+    if cut and all(abs(a - b) <= _CUTOUT_SLACK for a, b in zip(cut, declared, strict=True)):
+        return cut
+    return declared
+
+
+def _align_rows(ext, ref, scale, guess):
+    """The capture row where the device PNG's row 0 lies: the shift near
+    ``guess`` at which the PNG's silhouette ``ref`` (extent per row), drawn at
+    ``scale``, fits the captured silhouette ``ext`` best.
+
+    Every row votes. The rows of a body's widest part alone do not fix its
+    height: a button or one antialiased row moved their middle by up to 100 px."""
+    rows = np.where(ref > 0)[0]
+    want = ref[rows] * scale
+    # A badly fitting row counts as this much and no more, so a clipped band
+    # or a row the capture lacks cannot outvote the rest.
+    worst = max(4.0, want.max() * 0.05)
+    reach = int(want.max() * 0.3)
+    best = None
+    for dy in sorted(range(-reach, reach + 1), key=abs):    # nearest first: it wins a tie
+        at = np.rint(guess + dy + rows * scale).astype(int)
+        inside = (at >= 0) & (at < ext.size)
+        diff = np.full(rows.size, worst)
+        diff[inside] = np.minimum(np.abs(ext[at[inside]] - want[inside]), worst)
+        cost = float(diff.mean())
+        if best is None or cost < best[0]:
+            best = (cost, guess + dy)
+    return best[1]
+
+
+def _sdk_body_metrics(device_id, thr=WATCH_DARK_MAX):
     """Body-to-screen geometry of a device, read once from its SDK device PNG.
 
-    Returns ``(body_w, body_cx, body_cy, screen_cx, screen_cy, screen_r)`` in
-    PNG pixels, or None when the device ships no PNG. Cached: the PNG never
-    changes within a run and the flood fill is not free.
+    Returns ``(body_w, body_cx, body_cy, screen_cx, screen_cy, screen_r, rows)``
+    in PNG pixels (``rows``: the body's extent per row; ``screen_r`` is half the
+    display's width), or None when the device ships no PNG. The body is measured on
+    the PNG over white exactly as :func:`device_art_screen_circle` measures a
+    capture: same darkness cut-off ``thr``, same rows. Two different measures
+    of one body disagree wherever part of it is light (a steel case, a pale
+    band), and the display then landed up to 90 px off on some devices.
+    Cached: the PNG never changes within a run.
     """
-    if device_id in _sdk_metrics_cache:
-        return _sdk_metrics_cache[device_id]
+    key = (device_id, thr)
+    if key in _sdk_metrics_cache:
+        return _sdk_metrics_cache[key]
     result = None
     path = _sdk_device_png_path(device_id)
+    art = _sim_profile_art(device_id)
+    declared = None
+    if art is not None and (path is None or os.path.samefile(path, art[0])):
+        path, declared = art
     if path is not None:
         try:
             png = Image.open(path).convert("RGBA")
-            arr = np.array(png)
-            alpha = arr[:, :, 3].copy()
-            alpha[_sdk_workspace_mask(arr)] = 0
-            body = alpha > 0
-            ext, cxs = _row_extents(body, 0, body.shape[0])
-            metrics = _plateau_metrics(ext, cxs)
-            # The screen is the transparent cut-out — the SAME rectangle the
-            # framer pastes the face into, so this geometry and the composite
-            # can never disagree about where the display is.
-            sx0, sy0, sx1, sy1 = _detect_sdk_screen_rect(png)
+            screen = _sdk_screen_rect(png, declared)
+            sx0, sy0, sx1, sy1 = screen
+            # White margin all round: _watch_row_span drops rows at the edge.
+            m = 20
+            flat = Image.new("RGB", (png.width + 2 * m, png.height + 2 * m), "white")
+            flat.paste((0, 0, 0), (sx0 + m, sy0 + m, sx1 + m, sy1 + m))
+            flat.paste(png, (m, m), png)
+            watch = np.asarray(flat).min(2) < thr
+            span = _watch_row_span(watch)
+            ext, cxs = _row_extents(watch, *span) if span else (None, None)
+            metrics = _plateau_metrics(ext, cxs) if span else None
             if metrics is not None:
                 body_w, body_cx, body_cy = metrics
-                result = (body_w, body_cx, body_cy,
+                result = (body_w, body_cx - m, body_cy - m,
                           (sx0 + sx1) / 2.0, (sy0 + sy1) / 2.0,
-                          (sx1 - sx0) / 2.0)
+                          (sx1 - sx0) / 2.0, ext[m:m + png.height])
         except Exception:
             log.debug("could not read SDK body metrics for %s", device_id,
                       exc_info=True)
             result = None
-    _sdk_metrics_cache[device_id] = result
+    _sdk_metrics_cache[key] = result
     return result
 
 
@@ -1202,11 +1317,6 @@ def device_art_screen_circle(img, device_id, device_res=None):
     if corner < 180:
         return None                      # no white canvas -> not device art
 
-    sdk = _sdk_body_metrics(device_id)
-    if sdk is None:
-        return None
-    sdk_w, sdk_cx, sdk_cy, scr_cx, scr_cy, scr_r = sdk
-
     # Same two-pass mask as detect_device_art_geometry: dark colorways first,
     # then "anything meaningfully darker than the canvas" for ivory ones.
     thresholds = [WATCH_DARK_MAX]
@@ -1214,11 +1324,16 @@ def device_art_screen_circle(img, device_id, device_res=None):
     if light > WATCH_DARK_MAX:
         thresholds.append(light)
     for thr in thresholds:
+        sdk = _sdk_body_metrics(device_id, thr)
+        if sdk is None:
+            continue
+        sdk_w, sdk_cx, sdk_cy, scr_cx, scr_cy, scr_r, rows = sdk
         watch = a.min(2) < thr
         span = _watch_row_span(watch)
         if span is None:
             continue
-        metrics = _plateau_metrics(*_row_extents(watch, *span))
+        ext, cxs = _row_extents(watch, *span)
+        metrics = _plateau_metrics(ext, cxs)
         if metrics is None:
             continue
         body_w, body_cx, body_cy = metrics
@@ -1234,7 +1349,7 @@ def device_art_screen_circle(img, device_id, device_res=None):
             if round(s) not in (1, 2) or abs(s - round(s)) > 0.12:
                 continue
         cx = body_cx + (scr_cx - sdk_cx) * scale
-        cy = body_cy + (scr_cy - sdk_cy) * scale
+        cy = _align_rows(ext, rows, scale, body_cy - sdk_cy * scale) + scr_cy * scale
         log.debug("device-art glass: body %.0f px (%.2fx SDK) -> "
                   "centre=(%.0f,%.0f) r=%.0f", body_w, scale, cx, cy, r)
         return (int(round(cx)), int(round(cy)), int(round(r)))
@@ -1249,7 +1364,8 @@ WATCH_HEAD_PAD = 0.05
 def device_art_watch_box(img, device_id, device_res=None):
     """The crop box (x0, y0, x1, y1) of the watch HEAD in a device-art capture:
     the body's full width plus room for its buttons, and as tall, centred on
-    the display -- what a person sees of the watch, without the band. None
+    the display -- what a person sees of the watch, without the band. Taller
+    where the display itself is (a bike computer's). None
     when :func:`device_art_screen_circle` is None (not device art, no SDK PNG).
 
     Content-independent like the circle it is built from: the body's width is
@@ -1260,13 +1376,18 @@ def device_art_watch_box(img, device_id, device_res=None):
     if not circle or not sdk:
         return None
     cx, cy, r = circle
-    sdk_w, sdk_cx, _sdk_cy, scr_cx, _scr_cy, scr_r = sdk
+    sdk_w, sdk_cx, _sdk_cy, scr_cx, _scr_cy, scr_r, _rows = sdk
     scale = r / scr_r
     body_cx = cx - (scr_cx - sdk_cx) * scale
     half = sdk_w * scale * (0.5 + WATCH_HEAD_PAD)
+    half_h = half
+    art = _sim_profile_art(device_id)
+    if art is not None:
+        _x0, y0, _x1, y1 = art[1]
+        half_h = max(half, (y1 - y0) / 2.0 * scale + sdk_w * scale * WATCH_HEAD_PAD)
     W, H = img.size
-    box = (int(max(0, round(body_cx - half))), int(max(0, round(cy - half))),
-           int(min(W, round(body_cx + half))), int(min(H, round(cy + half))))
+    box = (int(max(0, round(body_cx - half))), int(max(0, round(cy - half_h))),
+           int(min(W, round(body_cx + half))), int(min(H, round(cy + half_h))))
     return box if box[2] > box[0] and box[3] > box[1] else None
 
 

@@ -315,3 +315,94 @@ def test_a_watch_peek_of_a_bare_display_falls_back_to_the_display(installed_devi
     ImageDraw.Draw(img).ellipse([170, 300, 470, 600], fill=(200, 200, 200))
     _got, used = _session().peek_view(img, "watch")
     assert used == "display"
+
+
+# --- devices whose picture is not <id>.png, and frames of another watch -------
+def _profile_device(root, dev, name, image="device.png", cutout=True):
+    """An installed device as the SDK lays it out: the fixture watch, scaled so
+    two devices differ, with its display named in simulator.json."""
+    import json
+    folder = root / dev
+    folder.mkdir()
+    img = Image.open(_sdk_png(folder))
+    (folder / f"{DEVICE}.png").unlink()
+    if not cutout:      # opaque glass, as the Instinct 3 AMOLED ships it
+        img.paste((0, 0, 0, 255), (SCREEN[0], SCREEN[1], SCREEN[2] + 1, SCREEN[3] + 1))
+    img.save(folder / image)
+    (folder / "simulator.json").write_text(json.dumps({
+        "image": image, "display": {"location": {
+            "x": SCREEN[0], "y": SCREEN[1],
+            "width": SCREEN[2] - SCREEN[0], "height": SCREEN[3] - SCREEN[1]}}}))
+    (folder / "compiler.json").write_text(json.dumps(
+        {"displayName": name, "resolution": {"width": DEVICE_RES}}))
+
+
+@pytest.fixture
+def sdk_devices(tmp_path, monkeypatch):
+    from ciqkit import sdk
+    root = tmp_path / "Devices"
+    root.mkdir()
+    monkeypatch.setattr(sdk, "devices_root", lambda: str(root))
+    framing._sdk_metrics_cache.clear()
+    framing._device_names.cache_clear()
+    yield root
+    framing._sdk_metrics_cache.clear()
+    framing._device_names.cache_clear()
+
+
+@pytest.mark.parametrize("cutout", [True, False], ids=["cut-out", "opaque-glass"])
+def test_the_device_picture_is_the_one_the_profile_names(sdk_devices, cutout):
+    """instinct3solar45mm ships ``device.png``, not ``<id>.png``. Unmeasured, its
+    crop came from the brightness detectors and changed with every screen."""
+    _profile_device(sdk_devices, "newer", "Newer", cutout=cutout)
+    got = {su.device_art_screen_circle(_capture(c), "newer", DEVICE_RES)
+           for c in (None, _qr_block, _bright_clock)}
+    assert len(got) == 1
+    assert all(abs(a - b) <= 3 for a, b in zip(got.pop(), _true_circle()))
+
+
+def test_a_light_part_of_the_body_does_not_move_the_glass(sdk_devices):
+    """The PNG and the capture are measured by one rule. A pale lower half
+    counted in one and not in the other moved the display down the band."""
+    _profile_device(sdk_devices, "steel", "Steel")
+    path = sdk_devices / "steel" / "device.png"
+    img = Image.open(path)
+    ImageDraw.Draw(img).rectangle([20, 290, 280, 410], fill=(200, 200, 200, 255))
+    img.save(path)
+    flat = Image.new("RGB", img.size, (0, 0, 0))
+    flat.paste(img, (0, 0), img)
+    shot = Image.new("RGB", (640, 900), (250, 250, 250))
+    shot.paste(flat.resize((600, 840)), (20, 30))
+    # the PNG's white workspace, as the simulator's canvas
+    got = su.device_art_screen_circle(shot, "steel", DEVICE_RES)
+    assert got and all(abs(a - b) <= 3 for a, b in zip(got, _true_circle()))
+
+
+def test_a_frame_is_measured_as_the_watch_its_title_named(sdk_devices, monkeypatch):
+    """A viewer asks for a frame after a job has loaded the next watch: the
+    last Venu 3 frames came back cropped with the Instinct's measurements."""
+    _profile_device(sdk_devices, "shown", "Shown\u00ae 3")
+    s = _session()
+    s.current = (None, "loaded-now")
+    asked = []
+    real = su.device_art_watch_box
+    monkeypatch.setattr(su, "device_art_watch_box",
+                        lambda img, dev, res: (asked.append(dev), real(img, dev, res))[1])
+    img = _capture()
+    assert s.peek_view(img, "watch")[1] == "display"     # untagged: the session's watch
+    img.info["ciq_device_name"] = "Shown 3"
+    assert s.peek_view(img, "watch")[1] == "watch"
+    assert asked == ["loaded-now", "shown"]
+
+
+def test_devices_sharing_a_name_prefer_the_session_and_unknown_names_keep_it(sdk_devices):
+    _profile_device(sdk_devices, "a", "Twin")
+    _profile_device(sdk_devices, "b", "Twin")
+    s = _session()
+    img = _capture()
+    img.info["ciq_device_name"] = "Twin"
+    assert s._frame_devices(img) == ["a", "b", DEVICE]
+    s.current = (None, "b")
+    assert s._frame_devices(img) == ["b"]
+    img.info["ciq_device_name"] = "Not installed"
+    assert s._frame_devices(img) == ["b"]

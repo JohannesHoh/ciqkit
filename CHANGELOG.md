@@ -255,6 +255,14 @@ has, install from a clone (`pip install -e ".[sim]"`).
 
 ### Fixed
 
+* `sim peek` / `peek-history` show the whole watch on every device. A kept frame was
+  cropped with the measurements of the watch loaded when a viewer asked, not of the one
+  in the picture; it is now measured as the watch its window title named. Devices whose
+  picture is not `<id>.png` (46 of 163 installed, Instinct 3 and fenix 5 Plus among them)
+  could not be measured at all, and on some others the display was placed up to 90 px too
+  high or low; the device picture and the display's place on it now come from
+  simulator.json, and the whole silhouette is lined up. The same measurement crops native
+  shots, so those move on the affected devices too.
 * macOS: the simulator's "There is no data connection … adb forward tcp:7381"
   alert kept coming back with an app that syncs to its phone. The simulator
   starts with its saved phone link, "Connected" out of the box, and with no

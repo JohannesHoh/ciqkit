@@ -613,6 +613,7 @@ to page on (`--max`, 1-30, default 30).
 * `job` is the job id, `label` the job's label (or its app id), at most 80
   characters. `app` is the app the job drives, `device_name` the watch model the
   simulator had loaded when the frame was taken (null when its window did not say).
+  The crop is measured as that model, also when another watch is loaded by now.
   `--crop watch` is Garmin's device artwork, as for `peek`.
 * Never starts a broker (not through ciqkit.app either) or a simulator, never
   focuses, clicks or launches; answered during a user hold and during a chunk.

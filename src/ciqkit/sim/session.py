@@ -277,21 +277,38 @@ class SimSession:
         device artwork, so it is for a viewer, never for a committed shot.
         When the capture is not device art there is no watch to show and the
         display crop stands in: the second value then says ``display``.
-        """
-        if crop == "watch":
-            box = self._watch_box(img)
-            if box is not None:
-                return img.crop(box), "watch"
-        return (self._crop_face(img) or img), "display"
 
-    def _watch_box(self, img):
+        Measured as the watch the picture SHOWS (:meth:`_frame_devices`), not
+        the one loaded now: a viewer asks for a frame after it was taken, and
+        a job may have loaded another watch since.
+        """
+        devices = self._frame_devices(img)
+        if crop == "watch":
+            for dev in devices:
+                box = self._watch_box(img, dev)
+                if box is not None:
+                    return img.crop(box), "watch"
+        return (self._crop_face(img, devices[0]) or img), "display"
+
+    def _frame_devices(self, img):
+        """The device ids to measure ``img`` as, likeliest first: those the
+        window title named when it was grabbed, then the session's own. The
+        session's stays in the list for a title no installed device carries,
+        or one read just before the simulator changed it."""
+        own = self._device_id()
+        name = (getattr(img, "info", None) or {}).get("ciq_device_name")
+        named = su.device_ids_named(name)
+        return [own] if own in named else [*named, own]
+
+    def _watch_box(self, img, dev=None):
         """The watch head in a device-art capture (su.device_art_watch_box):
         the body's full width with its buttons, as tall, centred on the
         display -- what a person sees of the watch in the simulator, without
         the length of band. None when the capture is not device art or the
         device ships no SDK PNG to measure the body against."""
         try:
-            return su.device_art_watch_box(img, self._device_id(), self._device_res())
+            dev = dev or self._device_id()
+            return su.device_art_watch_box(img, dev, self._device_res(dev))
         except Exception:
             return None
 
@@ -1447,9 +1464,9 @@ class SimSession:
         _SDK_RES_CACHE[dev] = res
         return res
 
-    def _face_cxcyrad(self, img):
+    def _face_cxcyrad(self, img, dev=None):
         """(cx, cy, radius) of the round watch face inside the full sim window, or
-        None.
+        None. ``dev``: the watch ``img`` shows, when that is not the session's.
 
         Device art first: when the simulator drew the watch body itself, the
         glass can be MEASURED against the SDK device PNG's own body-to-screen
@@ -1459,14 +1476,15 @@ class SimSession:
         bright page. Passing the device's logical resolution lets
         find_watch_face_auto snap the radius correctly.
         """
-        res = self._device_res()
+        dev = dev or self._device_id()
+        res = self._device_res(dev)
         try:
-            geo = su.device_art_screen_circle(img, self._device_id(), res)
+            geo = su.device_art_screen_circle(img, dev, res)
         except Exception:
             geo = None
         if geo:
             return geo
-        geo = self._sim_display_circle(img)
+        geo = self._sim_display_circle(img, dev)
         if geo:
             return geo
         for kwargs in ({"device_res": res}, {}):
@@ -1478,13 +1496,13 @@ class SimSession:
                 return r
         return None
 
-    def _sim_display_circle(self, img):
+    def _sim_display_circle(self, img, dev=None):
         """(cx, cy, radius) from the device profile's declared display rect
         (su.sim_display_box), or None when the capture is not that device's
         art drawn 1:1. Exact where it applies -- the Windows simulator --
         where the brightness detectors were measured ~110 px off."""
         try:
-            box = su.sim_display_box(img, self._device_id())
+            box = su.sim_display_box(img, dev or self._device_id())
         except Exception:
             box = None
         if not box:
@@ -1492,8 +1510,8 @@ class SimSession:
         x0, y0, x1, y1 = box
         return (x0 + x1) // 2, (y0 + y1) // 2, min(x1 - x0, y1 - y0) // 2
 
-    def _face_box(self, img):
-        r = self._face_cxcyrad(img)
+    def _face_box(self, img, dev=None):
+        r = self._face_cxcyrad(img, dev)
         if not r:
             return None
         cx, cy, rad = r
@@ -1502,8 +1520,8 @@ class SimSession:
                min(W, cx + rad), min(H, cy + rad))
         return box if box[2] > box[0] and box[3] > box[1] else None
 
-    def _crop_face(self, img):
-        box = self._face_box(img)
+    def _crop_face(self, img, dev=None):
+        box = self._face_box(img, dev)
         return img.crop(box) if box else None
 
     def _framed(self, img):
