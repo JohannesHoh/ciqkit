@@ -59,6 +59,7 @@ def set_phone_connection(state) -> dict:
     if not _su().IS_MAC:
         return {"ok": False, "requested": want, "state": None,
                 "error": "phone connection control is implemented for macOS only"}
+    _hold.check()   # it clicks a menu: not while the user holds the machine
     before = _su().read_phone_connection()
     if before != want:
         script = (
@@ -78,11 +79,16 @@ def set_phone_connection(state) -> dict:
             "changed": before != after, "previous": before}
 
 
-def _language_menu_script(click: str | None) -> str:
+def _language_menu_script(click: bool) -> str:
     """AppleScript over Settings > Language: list every item with its tick, or
-    click the item named ``click`` first."""
-    do = f'        click menu item "{click}"\n' if click else ""
+    with ``click`` first click the item named by the script's first argument.
+
+    The name is an osascript argument (``on run argv``), never pasted into the
+    script text: a name holding a ``"`` would end the literal there and run
+    the rest as AppleScript, which can ``do shell script``."""
+    do = '        click menu item (item 1 of argv)\n' if click else ""
     return (
+        'on run argv\n'
         'set FS to (ASCII character 31)\n'
         'tell application "System Events" to tell (first process whose name is "simulator")\n'
         '    tell menu 1 of menu bar item "Settings" of menu bar 1 to tell menu item "Language" to tell menu 1\n'
@@ -98,7 +104,8 @@ def _language_menu_script(click: str | None) -> str:
         '        end repeat\n'
         '        return out\n'
         '    end tell\n'
-        'end tell')
+        'end tell\n'
+        'end run')
 
 
 def read_language_menu(click: str | None = None):
@@ -106,8 +113,11 @@ def read_language_menu(click: str | None = None):
     With ``click`` the named item is clicked first."""
     if not _su().IS_MAC:
         return None
+    if click:
+        _hold.check()   # it clicks a menu: not while the user holds the machine
     try:
-        r = _su().subprocess.run(["osascript", "-e", _language_menu_script(click)],
+        r = _su().subprocess.run(["osascript", "-e", _language_menu_script(bool(click)),
+                                  *(["--", click] if click else [])],
                                  capture_output=True, text=True, timeout=10)
     except Exception:
         return None
