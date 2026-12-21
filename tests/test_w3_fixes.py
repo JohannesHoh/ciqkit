@@ -13,12 +13,15 @@ def _probe(monkeypatch, ok):
     monkeypatch.setattr(client, "_can_run_broker", lambda p: p in ok)
 
 
-def test_explicit_python_beats_cache_and_sys_executable(monkeypatch):
-    monkeypatch.setenv("CIQKIT_PYTHON", "explicit")
+def test_explicit_python_beats_cache_and_sys_executable(monkeypatch, tmp_path):
+    # A path, not a bare name: on Windows a bare CIQKIT_PYTHON is resolved on
+    # PATH only (never the cwd), and one that is not there is no candidate.
+    explicit = str(tmp_path / "explicit-python")
+    monkeypatch.setenv("CIQKIT_PYTHON", explicit)
     with open(client._cached_broker_python_path(), "w", encoding="utf-8") as f:
         json.dump({"python": "cached", "ciqkit_path": client._install_dir()}, f)
-    _probe(monkeypatch, {"explicit", "cached", sys.executable})
-    assert client.resolve_broker_python() == "explicit"
+    _probe(monkeypatch, {explicit, "cached", sys.executable})
+    assert client.resolve_broker_python() == explicit
 
 
 def test_sys_executable_beats_cache(monkeypatch):
