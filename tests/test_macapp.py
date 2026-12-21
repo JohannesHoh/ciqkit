@@ -187,7 +187,8 @@ def test_a_failing_app_falls_back_and_says_so(spawn, monkeypatch, tmp_path):
     def boom(env, log):
         raise macapp.AppError("no")
     monkeypatch.setattr(macapp, "launch", boom)
-    assert spawn() == [["/usr/bin/works", "-m", "ciqkit.sim.broker"]]
+    # -P: the daemon never takes its cwd onto sys.path (client._python_argv)
+    assert spawn() == [["/usr/bin/works", "-P", "-m", "ciqkit.sim.broker"]]
     assert "did not start (no)" in (tmp_path / "brokerd.log").read_text()
 
 

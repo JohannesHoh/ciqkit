@@ -308,6 +308,55 @@ CHUNK_REQUIRED: dict[str, tuple] = {
 MAX_CHUNK_S = 3600.0
 
 
+# ── Wire-field limits ────────────────────────────────────────────────────────
+# Everything below is checked here, at the one validation point, so a hostile
+# or mistaken client is refused before any chunk runs.
+# Generous on purpose: the longest real recipe (a `shots --all` job or a nav
+# recipe) is a few dozen entries.
+MAX_CHUNKS = 64
+MAX_STEPS = 64
+MAX_STR_LEN = 4096          # any string that reaches the filesystem or a command
+MAX_NAME_LEN = 128
+MAX_DEVICE_LEN = 64
+# Keys a nav step may press. Names mirror the keycode map in
+# capture/screenshot_utils.phys_key (the owner); any other key is one printable
+# ASCII character that is not a quote or backslash (it is spliced into AppleScript).
+KEY_NAMES = ("up", "down", "left", "right", "return", "enter", "escape", "esc",
+             "space", "tab", "delete")
+MODIFIER_NAMES = ("command", "cmd", "shift", "option", "alt", "control", "ctrl")
+
+
+def out_dir_error(where: str, v) -> str | None:
+    """Why ``v`` is not an acceptable output directory, or None (unset is fine).
+
+    Any directory is allowed (the CLI takes the user's), but it must be
+    absolute: the broker's cwd is not the caller's. Front-ends resolve it
+    (jobs.abs_out_dir) before sending.
+    """
+    if v is None or v == "":
+        return None
+    if not isinstance(v, str) or "\0" in v or len(v) > MAX_STR_LEN or not os.path.isabs(v):
+        return f"{where}: out_dir must be an absolute path string"
+    return None
+
+
+def wait_timeout_error(v) -> str | None:
+    """Why a wire ``timeout_s`` is unusable, or None. NaN made WAIT spin forever."""
+    if (isinstance(v, bool) or not isinstance(v, (int, float))
+            or not math.isfinite(v) or v < 0):
+        return f"timeout_s={v!r} must be a finite number >= 0"
+    return None
+
+
+def _strings_error(where: str, d: dict) -> str | None:
+    """Over-long or NUL-carrying strings (also inside lists) in an args dict."""
+    for k, v in d.items():
+        for x in (v if isinstance(v, list) else [v]):
+            if isinstance(x, str) and (len(x) > MAX_STR_LEN or "\0" in x):
+                return f"{where}: {k} is too long or contains NUL"
+    return None
+
+
 def _budget_error(where: str, name: str, v: float) -> str | None:
     # json.loads accepts NaN and 1e400. A NaN max_s reached Thread.join() on
     # the scheduler thread, raised there, and took the whole broker -- and
@@ -433,6 +482,20 @@ def step_errors(step, where: str = "step") -> list[str]:
             errs.append(f"{where}: gap_s must be a number in [0.05, 2] seconds")
     if kind == "swipe":
         errs.extend(_swipe_errors(step, where))
+    if (e := _strings_error(where, step)) is not None:
+        errs.append(e)
+    if kind == "key" and step.get("key") is not None:
+        k = step["key"]
+        if not (isinstance(k, str) and (k.lower() in KEY_NAMES or (
+                len(k) == 1 and k.isascii() and k.isprintable() and k not in "\"'\\"))):
+            errs.append(f"{where}: key {str(k)[:20]!r} must be one printable character "
+                        f"(no quotes or backslash) or one of {', '.join(KEY_NAMES)}")
+    if kind == "key" and step.get("modifiers") is not None:
+        mods = step["modifiers"]
+        if not (isinstance(mods, list) and all(
+                isinstance(m, str) and m in MODIFIER_NAMES for m in mods)):
+            errs.append(f"{where}: modifiers must be a list of "
+                        f"{', '.join(MODIFIER_NAMES)}")
     if kind == "fit" and not (isinstance(step.get("path"), str) and step.get("path")):
         errs.append(f"{where}: kind 'fit' needs a path (the .fit/.gpx file to play back)")
     if kind == "shot_on":
@@ -442,6 +505,8 @@ def step_errors(step, where: str = "step") -> list[str]:
             errs.append(f"{where}: kind 'shot_on' needs a name (the PNG's file name)")
         elif (e := name_error(step["name"])) is not None:
             errs.append(f"{where}: name {e}")
+        if (e := out_dir_error(where, step.get("out_dir"))) is not None:
+            errs.append(e)
         t = step.get("timeout", 20)
         if isinstance(t, bool) or not isinstance(t, (int, float)) or not 0 < t <= 600:
             errs.append(f"{where}: shot_on timeout must be a number in (0, 600] seconds")
@@ -504,7 +569,7 @@ def path_error(p: str) -> str | None:
 # (Devices/<device>/simulator.json) and substituted into the build command
 # template before shlex.split, so `../x`, an absolute path or a space must not
 # get through: they read another directory's files or add build-script args.
-_DEVICE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+_DEVICE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")   # used with fullmatch
 
 
 def _record_errors(args: dict, where: str) -> list[str]:
@@ -531,11 +596,14 @@ def _record_errors(args: dict, where: str) -> list[str]:
     return errs
 
 
-def device_error(d: str) -> str | None:
-    """Why ``d`` is not a device id, or None."""
-    if not _DEVICE_RE.fullmatch(d) or ".." in d:
-        return ("must be a device id (letters, digits, '_', '.', '-'), "
-                f"got {d!r}")
+def device_error(d) -> str | None:
+    """Why ``d`` is not a device id, or None. Also asked of a chunk's own
+    ``device`` argument, which the broker prefers over the job's."""
+    if not isinstance(d, str):
+        return f"must be a string, got {type(d).__name__}"
+    if not _DEVICE_RE.fullmatch(d) or ".." in d or len(d) > MAX_DEVICE_LEN:
+        return ("must be a device id (letters, digits, '_', '.', '-', at most "
+                f"{MAX_DEVICE_LEN} characters), got {d[:80]!r}")
     return None
 
 
@@ -545,8 +613,9 @@ def name_error(n: str) -> str | None:
     A plain file name only: a separator or ``..`` wrote the PNG/GIF outside
     out_dir, over whatever was there. Both separators on every OS, so a job
     that is valid on one platform is valid on all of them."""
-    if any(c in n for c in "/\\:") or n in (".", ".."):
-        return f"must be a plain file name (no path separators, drive or '..'), got {n!r}"
+    if any(c in n for c in "/\\:\0") or n in (".", "..") or len(n) > MAX_NAME_LEN:
+        return ("must be a plain file name (no path separators, drive, NUL or '..', "
+                f"at most {MAX_NAME_LEN} characters), got {n[:80]!r}")
     if (e := path_error(n)) is not None:
         return e
     return None
@@ -570,6 +639,8 @@ def validate_job(job: Job) -> list[str]:
             errs.append(f"{name} must be a string, got {type(v).__name__}")
     if isinstance(job.device, str) and (e := device_error(job.device)):
         errs.append(f"device {e}")
+    if len(job.chunks) > MAX_CHUNKS:
+        errs.append(f"job has {len(job.chunks)} chunks; at most {MAX_CHUNKS}")
     if not job.chunks:
         # Zero chunks is never runnable and never terminal: its WAIT hung to
         # the timeout and it kept the broker from ever idling out.
@@ -588,6 +659,17 @@ def validate_job(job: Job) -> list[str]:
         if not isinstance(c.args, dict):
             errs.append(f"{where}: args must be an object")
             continue
+        if (e := _strings_error(where, c.args)) is not None:
+            errs.append(e)
+        # The broker prefers args["device"] over job.device (load/test chunks
+        # carry one), and it reaches the build command's argv.
+        if "device" in c.args and (e := device_error(c.args["device"])) is not None:
+            errs.append(f"{where}: device {e}")
+        if c.kind in (ChunkKind.SHOT, ChunkKind.RECORD):
+            # <out_dir>/<name>.png|gif: both halves decide where a file lands
+            # (the name is checked below, with the other path arguments).
+            if (e := out_dir_error(where, c.args.get("out_dir"))) is not None:
+                errs.append(e)
         for key in req:
             alts = key if isinstance(key, tuple) else (key,)
             # A non-empty STRING: every required arg is a path or a file name,
@@ -627,6 +709,8 @@ def validate_job(job: Job) -> list[str]:
             steps = c.args.get("steps") or []
             if not isinstance(steps, list):
                 errs.append(f"{where}: steps must be a list")
+            elif len(steps) > MAX_STEPS:
+                errs.append(f"{where}: {len(steps)} steps; at most {MAX_STEPS}")
             else:
                 for j, st in enumerate(steps):
                     errs.extend(step_errors(st, f"{where} step {j + 1}"))

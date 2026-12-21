@@ -30,6 +30,7 @@ import dataclasses
 import functools
 import hashlib
 import io
+import errno
 import logging
 import math
 import os
@@ -95,11 +96,6 @@ _CONN_SLOTS = threading.BoundedSemaphore(MAX_CONNS)
 # peer that never sends a newline would otherwise grow the handler's buffer
 # without bound for the whole hour the socket may stay open.
 MAX_LINE = 1024 * 1024
-# Whole time a TCP peer gets to send its auth line. A socket timeout alone is
-# per recv: a peer trickling one byte every few seconds held a handler slot for
-# hours, and MAX_CONNS of those locked every real client out. A client sends
-# its token right after connect(), so this is ample.
-AUTH_DEADLINE_S = 5.0
 # What a build (and, in TEST_BATCH, the test run after it) is given LESS than
 # the chunk's max_s. _run_chunk joins the worker for exactly max_s, so a call
 # handed the full max_s always loses that race: the job then fails as "chunk
@@ -189,6 +185,17 @@ class _PeekRequest:
         self.taken = False
         self.done = threading.Event()
         self.result = None      # cache entry dict, or an error reply
+# Connections that failed the TCP token check and are being answered. A refusal
+# lingers up to ~0.5 s (see _refuse), after the connection has left the
+# listener's pre-auth pool, so without its own bound a flood of bad
+# connections keeps one thread and one fd each: EMFILE, or no threads left.
+# Past this, a failed connection is closed without an answer.
+_REFUSE_SLOTS = threading.BoundedSemaphore(8)
+# accept() errors that mean "out of a resource right now", not "the listening
+# socket is broken": wait and keep serving.
+_ACCEPT_RETRY = frozenset(getattr(errno, n) for n in (
+    "EMFILE", "ENFILE", "ENOBUFS", "ENOMEM", "ECONNABORTED", "EPROTO", "EINTR",
+    "EAGAIN", "WSAEMFILE", "WSAECONNRESET", "WSAENOBUFS") if hasattr(errno, n))
 
 log = logging.getLogger("ciqkit.sim.broker")
 
@@ -2975,18 +2982,38 @@ def serve(sock_path: str | None = None):
                 conn, _ = srv.accept()
             except TimeoutError:
                 continue
-            # Bounded: a connection thread lives as long as its client keeps
-            # the socket open (up to an hour), so one client in a reconnect
-            # loop could otherwise pile up threads until the process died.
-            # Turning the excess away with an error beats falling over.
-            if not _CONN_SLOTS.acquire(blocking=False):
-                log.warning("refusing a connection: all %d handler slots are "
-                            "busy", MAX_CONNS)
-                _refuse(conn, proto.error_reply(
-                    proto.E_BUSY, "broker is out of connection slots; retry shortly"))
+            except OSError as e:
+                if e.errno not in _ACCEPT_RETRY:
+                    raise
+                # Out of fds (or the peer vanished): this must not stop the
+                # daemon, whose jobs are still running. Back off so the
+                # threads that hold the fds can finish and free them.
+                log.warning("accept failed (%s); retrying", e)
+                time.sleep(0.1)
                 continue
-            threading.Thread(target=_handle_conn, args=(broker, conn, listener),
-                             daemon=True).start()
+            if listener.token is not None:
+                # TCP: anyone local can connect, so a connection takes a
+                # handler slot only once it has shown the token (see
+                # _handle_conn). Until then it sits in the listener's small
+                # pre-auth pool, which evicts its oldest member when full.
+                listener.admit(conn)
+            elif not _take_slot(conn):
+                continue
+            try:
+                threading.Thread(target=_handle_conn, args=(broker, conn, listener),
+                                 daemon=True).start()
+            except RuntimeError:
+                # Cannot start a thread: give back what this connection holds
+                # rather than let the error end the accept loop.
+                log.warning("could not start a handler thread; dropping a connection")
+                listener.forget(conn)
+                if listener.token is None:
+                    _CONN_SLOTS.release()
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                time.sleep(0.1)
     finally:
         broker._stop = True
         with broker.cond:
@@ -3011,6 +3038,22 @@ def serve(sock_path: str | None = None):
         while broker._requests_in_flight and time.time() < deadline:
             time.sleep(0.02)
         print("[ciqsimd] stopped", file=sys.stderr)
+
+
+def _take_slot(conn: socket.socket) -> bool:
+    """Take a handler slot for ``conn``, or answer and close it.
+
+    Bounded: a connection thread lives as long as its client keeps the socket
+    open (up to an hour), so one client in a reconnect loop could otherwise
+    pile up threads until the process died. Turning the excess away with an
+    error beats falling over.
+    """
+    if _CONN_SLOTS.acquire(blocking=False):
+        return True
+    log.warning("refusing a connection: all %d handler slots are busy", MAX_CONNS)
+    _refuse(conn, proto.error_reply(
+        proto.E_BUSY, "broker is out of connection slots; retry shortly"))
+    return False
 
 
 def _refuse(conn: socket.socket, resp: dict) -> None:
@@ -3039,70 +3082,43 @@ def _refuse(conn: socket.socket, resp: dict) -> None:
             pass
 
 
-def _authenticate_within(listener: transport.Listener, conn: socket.socket,
-                         reader, deadline_s: float) -> bool:
-    """``listener.authenticate`` with a total deadline, not a per-recv one.
-
-    Past the deadline a watchdog shuts the socket down, which ends the blocked
-    read (an empty line: not authenticated). The lock keeps it from cutting a
-    connection that has just authenticated."""
-    lock = threading.Lock()
-    state = {"done": False}
-
-    def cut():
-        with lock:
-            if state["done"]:
-                return
-            state["done"] = True
-        try:
-            conn.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-
-    dog = threading.Timer(deadline_s, cut)
-    dog.daemon = True
-    dog.start()
-    try:
-        ok = listener.authenticate(reader)
-    finally:
-        dog.cancel()
-    with lock:
-        if state["done"]:       # the watchdog won: the socket is already cut
-            return False
-        state["done"] = True
-    return ok
-
-
 def _handle_conn(broker: Broker, conn: socket.socket,
                  listener: transport.Listener | None = None):
-    """Serve one client connection: JSON lines in, JSON lines out."""
-    conn.settimeout(3600)
+    """Serve one client connection: JSON lines in, JSON lines out.
+
+    On a unix socket the accept loop already took this connection's handler
+    slot; on TCP it is taken here, after the token (see serve()).
+    """
+    slotted = listener is None or listener.token is None
     try:
         with conn:
-            f = conn.makefile("rb")
-            if listener is not None:
+            if not slotted:
                 # Nothing a connection sends is looked at until it has proved
-                # it may talk to us. Short deadline: an unauthenticated peer
-                # must not hold a handler slot for an hour.
-                conn.settimeout(AUTH_DEADLINE_S)
-                if not _authenticate_within(listener, conn, f, AUTH_DEADLINE_S):
+                # it may talk to us, under one absolute deadline for the whole
+                # auth line (Listener.authenticate).
+                if not listener.authenticate(conn):
                     # Logs how it failed: a peer that connected and sent
                     # nothing (a port probe, a client that gave up) is not
                     # the same as one holding a wrong token.
                     log.warning("refused a connection that did not authenticate (%s)",
                                 "no auth line" if listener.last_auth_empty else "bad token")
-                    f.close()
-                    _refuse(conn, proto.error_reply(proto.E_UNAUTHORIZED, "unauthorized"))
+                    if _REFUSE_SLOTS.acquire(blocking=False):
+                        try:
+                            _refuse(conn, proto.error_reply(proto.E_UNAUTHORIZED, "unauthorized"))
+                        finally:
+                            _REFUSE_SLOTS.release()
+                    return      # `with conn` closes it, unanswered
+                if not _take_slot(conn):
                     return
-                conn.settimeout(3600)
+                slotted = True
+            conn.settimeout(3600)
+            f = conn.makefile("rb")
             # Once per connection: the kernel recorded it at connect().
             peer = transport.peer_pid(conn)
             while True:
-                # Bounded read: `for line in f` buffers until a newline, however
-                # far away, so one peer could make this thread hold any amount
-                # of memory. A line longer than MAX_LINE is refused and the
-                # connection dropped -- its tail is not a request boundary we
-                # could resynchronise on.
+                # Capped, and read no further than the cap: an unbounded
+                # readline lets one connection make the daemon buffer a line
+                # of any size.
                 line = f.readline(MAX_LINE + 1)
                 if not line:
                     break
@@ -3139,7 +3155,8 @@ def _handle_conn(broker: Broker, conn: socket.socket,
     except Exception:
         log.exception("a connection handler failed")
     finally:
-        _CONN_SLOTS.release()
+        if slotted:
+            _CONN_SLOTS.release()
 
 
 if __name__ == "__main__":
