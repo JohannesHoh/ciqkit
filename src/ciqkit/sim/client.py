@@ -1340,10 +1340,26 @@ def _quit_direct(force: bool) -> dict:
 
 def _write_atomic(path: str, data: bytes) -> None:
     """A viewer polling ``path`` never reads a half-written PNG."""
-    tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "wb") as fh:
-        fh.write(data)
-    os.replace(tmp, path)
+    # mkstemp, not "<path>.<pid>.tmp": that name can be guessed, and open()
+    # follows a symlink someone left there, writing the PNG wherever it points
+    # (the output folder may be a shared one such as /tmp).
+    import tempfile
+    d, base = os.path.split(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=f".{base}.", suffix=".tmp", dir=d)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        if not IS_WIN:
+            # mkstemp makes it 0600; a screenshot is as readable as any file
+            # this command writes (the viewer may be another user's browser).
+            um = os.umask(0)
+            os.umask(um)
+            os.chmod(tmp, 0o666 & ~um)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def _peek_direct(device: str | None, crop: str = "display") -> dict:

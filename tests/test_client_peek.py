@@ -203,3 +203,20 @@ def test_a_refused_look_without_the_app_starts_nothing(tmp_path, monkeypatch, ca
     r = _out(capsys)
     assert r["code"] == proto.E_INTERNAL and r["screen_recording"] is False
     assert "broker_started" not in r
+
+
+def test_peek_out_does_not_write_through_a_planted_temp_symlink(tmp_path):
+    # The old temp name was <out>.<pid>.tmp: guessable, and open() followed a
+    # symlink left there.
+    import os
+    from ciqkit.sim import client as c
+    out = tmp_path / "peek.png"
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"keep")
+    try:
+        os.symlink(victim, f"{out}.{os.getpid()}.tmp")
+    except (OSError, NotImplementedError):      # Windows without the privilege
+        pass
+    c._write_atomic(str(out), b"png")
+    assert out.read_bytes() == b"png" and victim.read_bytes() == b"keep"
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith(".")) == []
