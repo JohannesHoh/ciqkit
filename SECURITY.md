@@ -152,3 +152,33 @@ scoped to your own uid on POSIX and your own logon session on Windows.
 On Windows the broker also dismisses error dialogs before a push and a
 capture. Only dialogs belonging to the simulator process are touched; other
 applications' windows never are.
+
+## The user hold, the panel and `ciqkit.app`
+
+**The hold is a courtesy between cooperating tools, not a boundary.**
+`ciqkit hold` writes a file in your private runtime directory; the broker, the
+`sim` lease and the gesture layer all refuse to drive the simulator while it is
+there. The MCP server deliberately has no tool that lifts it. But any process
+running as you can delete that file or run `ciqkit resume`, so an agent with
+shell access is kept off the simulator by its instructions, not by ciqkit.
+
+**The panel** (`ciqkit panel`) only writes that hold file and reads the
+broker's status. Its "Open session" link is taken from the submitting
+process's environment and is opened only when its host is this machine
+(`127.0.0.1`, `localhost` or `::1`, plain http, no credentials in the URL).
+
+**`ciqkit.app`** (macOS, opt-in via `ciqkit mac-app install`) exists so the
+broker has its own entry under Accessibility and Screen Recording. It is
+signed with a self-signed certificate that lives in a keychain of its own
+under `~/Library/Application Support/ciqkit/signing`, with that keychain's
+password in a `0600` file beside it. macOS keys the two permissions on that
+certificate, so whoever can read this folder (any process running as you) can
+sign another program into them. `ciqkit mac-app uninstall` deletes the
+certificate and clears the permission entries. The app is not notarised and
+is signed without the hardened runtime.
+
+**Anyone on the control socket can also look and stop.** `sim peek` and
+`sim peek-history` return what is on the watch screen (the broker keeps up to
+400 recent job frames in memory, never on disk), and `sim quit` closes the
+simulator (`--force` cancels the jobs using it). The socket's access rule in
+§1 is what protects all three.
