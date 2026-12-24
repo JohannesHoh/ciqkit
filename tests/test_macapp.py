@@ -372,3 +372,22 @@ def test_keychain_password_goes_through_stdin_not_argv(monkeypatch):
         macapp._security_secret(["unlock-keychain", "-p", "s3cret", 'a"b'], "unlock")
     # The refusal reaches the terminal and the log: it must not carry the password.
     assert "s3cret" not in str(ei.value)
+
+
+def test_launch_runs_the_broker_in_the_runtime_dir_not_the_callers(monkeypatch, tmp_path):
+    """The broker outlives its caller: a deleted caller cwd broke every capture."""
+    caller = tmp_path / "worktree"
+    caller.mkdir()
+    monkeypatch.chdir(caller)
+    sent = {}
+
+    def fake_open(cmd, *a, **k):
+        with open(cmd[-1], "rb") as f:
+            sent.update(kv.split("=", 1) for kv in os.fsdecode(f.read()).split("\0") if kv)
+        os.unlink(cmd[-1])
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(macapp, "_run", fake_open)
+    macapp.launch({"A": "1"}, str(tmp_path / "log"))
+    assert sent["CIQKIT_APP_CWD"] == macapp.paths.runtime_dir()
+    assert sent["A"] == "1"

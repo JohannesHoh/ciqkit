@@ -434,7 +434,10 @@ def launch(env: dict, log_path: str) -> None:
     The environment travels in a private file the launcher deletes, not in
     ``open --env``: arguments are readable by every process on the machine.
     """
-    env = dict(env, CIQKIT_APP_LOG=log_path, CIQKIT_APP_CWD=os.getcwd(), CIQKIT_APP="1")
+    # The private runtime dir, never the caller's cwd, as in client.spawn_daemon:
+    # the broker outlives the caller, and every os.path.abspath() in it raises
+    # once that directory is deleted (a removed git worktree).
+    env = dict(env, CIQKIT_APP_LOG=log_path, CIQKIT_APP_CWD=paths.runtime_dir(), CIQKIT_APP="1")
     fd, path = tempfile.mkstemp(prefix="app-env-", dir=paths.runtime_dir())
     try:
         with os.fdopen(fd, "wb") as f:
