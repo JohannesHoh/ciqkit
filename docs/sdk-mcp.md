@@ -124,10 +124,11 @@ fallback. Unset, the server reads `data/` next to its own `dist/` as before.
 
 ## The gotchas database
 
-`data/gotchas.json` is 52 entries written from things that actually broke,
+`data/gotchas.json` is 56 entries written from things that actually broke,
 each with the wrong approach, the correct one, and code for both. Examples:
 
-* container-access warnings in Monkey C are expected, not errors;
+* most container-access warnings in Monkey C are expected, but indexing a value that
+  may be a String has been a compile error since SDK 9.3.1;
 * `System.getTimer()` is a **signed** 32-bit value and goes negative after ~24.8
   days of uptime, so comparing raw timer values against a deadline eventually
   locks your app;

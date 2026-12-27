@@ -10,7 +10,7 @@
     ],
     "severity": "medium",
     "wrong": "Trying to suppress 'Cannot determine if container access is using container type' warnings by casting array access with 'as Type'.",
-    "correct": "Accept that Monkey C arrays are Array<Object>. Container access warnings are expected and not errors.",
+    "correct": "Accept that Monkey C arrays are Array<Object>. Container access warnings are expected and not errors. Exception: a value whose type may include String, such as the result of Storage.getValue(), does need a type before you index it; since SDK 9.3.1 that is a compile error (gotcha-059).",
     "codeWrong": "var val = arr[i] as Number;  // Creates worse errors",
     "codeCorrect": "var val = arr[i];  // Accept the warning",
     "source": "field use"
@@ -814,7 +814,7 @@
     "wrong": "Wrapping a risky call in try/catch and treating it as handled. Monkey C has two failure hierarchies: Lang.Exception (InvalidValueException, UnexpectedTypeException, ...), which try/catch catches, and VM Errors ('Invalid Value', 'Unexpected Type Error', 'Too Many Timers Error', 'Watchdog Tripped Error', 'Out Of Memory Error'), which it does NOT. The trap is that the crash report's backtrace points at the line INSIDE the try, so the code looks like it should have been safe. Two production crashes were exactly this: 'Invalid Value' at `try { field.setData(value); } catch (e) {}` in a helper literally named _safeSetData, and 'Too Many Timers Error' at `try { _timer.start(...) } catch (e) { _timer = null; }`.",
     "correct": "Prevent, do not catch. Make the value or the state valid BEFORE the call: clamp a number into the field's declared FIT type (null/NaN/negative/over-range are all fatal), and keep concurrent Timer.Timer objects under the device limit instead of hoping the allocation failure is catchable. Keep the try/catch for the genuine Lang.Exception cases, but never let it be the only defence. The two working guards are a clamp helper for FIT values and a small timer pool (see gotcha-053).",
     "codeWrong": "// Reads as safe. Is not: setData() raises a VM Error, and the\n// crash trace points at this exact line, inside the try.\nhidden function _safeSetData(field, value) {\n    if (field != null) {\n        try { field.setData(value); } catch (e) {}\n    }\n}",
-    "codeCorrect": "// Clamp first — null/NaN/negative/over-range never reach setData().\n// NaN fails every comparison, so it falls through to 0.\nfunction u(value, maxVal) {\n    if (value == null) { return 0; }\n    if (value instanceof Toybox.Lang.Number) {\n        if (value < 0) { return 0; }\n        if (value > maxVal) { return maxVal; }\n        return value;\n    }\n    if (value instanceof Toybox.Lang.Float) {\n        if (value >= maxVal) { return maxVal; }\n        if (value >= 0) { return value.toNumber(); }\n    }\n    return 0;\n}",
+    "codeCorrect": "// Clamp first — null/NaN/negative/over-range never reach setData().\n// NaN is the only value that differs from itself; do not rely on >= (gotcha-058).\nfunction u(value, maxVal) {\n    if (value == null) { return 0; }\n    if (value instanceof Toybox.Lang.Number) {\n        if (value < 0) { return 0; }\n        if (value > maxVal) { return maxVal; }\n        return value;\n    }\n    if (value instanceof Toybox.Lang.Float) {\n        if (value != value) { return 0; }   // NaN\n        if (value >= maxVal) { return maxVal; }\n        if (value >= 0) { return value.toNumber(); }\n    }\n    return 0;\n}",
     "source": "field use (two production crash reports: Invalid Value in a try-wrapped FitContributor.Field.setData, Too Many Timers in a try-wrapped Timer.start)"
   },
   {
@@ -912,5 +912,47 @@
     "codeWrong": "hidden var _menuAt = -10000;\nfunction onMenu() {\n    var now = System.getTimer();\n    if (now - _menuAt < 700) { return true; }   // always true when now < 0\n    _menuAt = now;\n    WatchUi.pushView(new Rez.Menus.Main(), new MenuDelegate(), WatchUi.SLIDE_UP);\n    return true;\n}\n// and: hidden var _nextAt = 0; ... if (System.getTimer() < _nextAt) { return; }",
     "codeCorrect": "hidden var _menuAt = null;   // null = never\nfunction onMenu() {\n    var now = System.getTimer();\n    if (_menuAt != null && now - _menuAt >= 0 && now - _menuAt < 700) { return true; }\n    _menuAt = now;\n    WatchUi.pushView(new Rez.Menus.Main(), new MenuDelegate(), WatchUi.SLIDE_UP);\n    return true;\n}\n// retry: hidden var _nextAt = null; ... if (_nextAt != null && _nextAt - System.getTimer() > 0) { return; }",
     "source": "Field use, 2026-12: a watch app's in-activity menu stopped opening on a long-running Venu 3 (held button and touch-hold alike), leaving no way to save or leave the activity. Reproduced in the Connect IQ simulator by shifting the timer value negative; fixed with a null seed and difference compares. A repo-wide audit of the same code base found the raw-compare form too: an app-start config request that was never sent on such watches. SDK API docs: System.getTimer() returns Lang.Number (32-bit signed)."
+  },
+  {
+    "id": "gotcha-058",
+    "title": "NaN >= x and NaN <= x can be TRUE: a guard that relies on NaN failing every comparison lets it through",
+    "api": "Lang",
+    "tags": [
+      "NaN",
+      "float",
+      "comparison",
+      "clamp",
+      "FitContributor",
+      "setData",
+      "simulator",
+      "sdk-9.3.1"
+    ],
+    "severity": "high",
+    "wrong": "Expecting NaN to fail every comparison, as IEEE 754 says. In the SDK 9.3.1 simulator NaN >= x and NaN <= x are true, while <, > and == stay false. In the 9.1.0 simulator all of them are false. A clamp such as `if (v >= max) { return max; }` then turns NaN into the maximum, so a 16-bit FIT field records 65535. It is the simulator's runtime, not the compiler: one PRG built by 9.1.0 answers differently in the two simulators. Real watches were not measured.",
+    "correct": "Test for NaN itself, first: NaN is the only value that is not equal to itself, so `value != value` is true only for NaN, in both simulators, for Float and Double. A guard written as !(a > b) also still catches it.",
+    "codeWrong": "// NaN is meant to fall through to 0. In the 9.3.1 simulator it returns max.\nfunction clamp(v as Float, max as Number) as Number {\n    if (v >= max) { return max; }\n    if (v >= 0) { return v.toNumber(); }\n    return 0;\n}",
+    "codeCorrect": "function clamp(v as Float, max as Number) as Number {\n    if (v != v) { return 0; }   // NaN\n    if (v >= max) { return max; }\n    if (v >= 0) { return v.toNumber(); }\n    return 0;\n}",
+    "source": "Field use, 2026-12: a unit test that had passed on SDK 9.1.0 failed after the update to 9.3.1 (NaN clamped to 65535). Measured with a probe app built by both compilers and run in both simulators, on venu3."
+  },
+  {
+    "id": "gotcha-059",
+    "title": "SDK 9.3.1: \"Cannot perform container access on 'String' type\" is an error now, so an untyped Storage.getValue() result cannot be indexed",
+    "api": "Application.Storage",
+    "tags": [
+      "typecheck",
+      "compiler",
+      "container-access",
+      "Storage",
+      "getValue",
+      "String",
+      "sdk-9.3.1",
+      "upgrade"
+    ],
+    "severity": "medium",
+    "wrong": "Reading a stored array into an untyped variable and indexing it. The compiler knows only that Storage.getValue() may return a String, among other types, and String has no [] access. Up to SDK 9.1.0 that was the warning 'Cannot determine if container access is using container type'; in 9.3.1 some of these places stop the build with \"Cannot perform container access on '$.Toybox.Lang.String' type\". Code that built for months fails after an SDK update without any change.",
+    "correct": "Say what the key holds where you read it: `as Lang.Array<Lang.Number>?` (with ? because the key may be missing). It is a compile-time statement and checks nothing at run time, so keep the null check, and an instanceof check where an older version may have stored another type. It builds on SDK 9.1.0 as well.",
+    "codeWrong": "var log = Storage.getValue(\"openLog\");\nif (log == null) { log = []; }\nfor (var i = 0; i < log.size(); i++) {\n    if (log[i] > cutoff) { kept.add(log[i]); }   // error in 9.3.1\n}",
+    "codeCorrect": "var log = Storage.getValue(\"openLog\") as Lang.Array<Lang.Number>?;\nif (log == null) { log = []; }\nfor (var i = 0; i < log.size(); i++) {\n    if (log[i] > cutoff) { kept.add(log[i]); }\n}",
+    "source": "Field use, 2026-12: three of seventeen apps stopped compiling after the update from SDK 9.1.0 to 9.3.1. The 9.3.1 release notes list it as raising an error instead of a warning for container access on a string."
   }
 ]

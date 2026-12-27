@@ -113,6 +113,8 @@ has, install from a clone (`pip install -e ".[sim]"`).
 * Gotcha 056: monkeyc does not flag an API above the target device's level:
   `WatchUi.getCurrentView()` (3.4.0, like `showToast()`) builds cleanly for an
   API 3.3 device and dies there with Symbol Not Found.
+* Gotchas 058–059, both from the update to SDK 9.3.1: `NaN >= x` is true in its simulator,
+  so test `value != value`; indexing an untyped `Storage.getValue()` result is a compile error.
 * CI rejects unknown keys in `gotchas.json`. Gotchas 049–051 carried their code
   samples under `wrongCode`/`correctCode`, which the server never rendered; they
   now use `codeWrong`/`codeCorrect`.
